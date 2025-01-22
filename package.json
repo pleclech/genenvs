@@ -1,5 +1,5 @@
 {
-	"name": "@pleclech/genenvs",
+	"name": "@libs/genenvs",
 	"version": "1.0.1",
 	"scripts": {
 		"typecheck": "bunx --bun tsc",
@@ -37,6 +37,6 @@
 		"directory": "packages/genenvs"
 	},
 	"publishConfig": {
-		"@ep:registry": "https://git-lab.atouchofcode.com/api/v4/projects/145/packages/npm/"
+		"@libs:registry": "https://git-lab.atouchofcode.com/api/v4/groups/73/packages/npm/"
 	}
 }
