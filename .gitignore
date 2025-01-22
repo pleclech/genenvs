@@ -2,5 +2,7 @@
 !.gitignore
 !package.json
 !tsconfig.json
+!bun.lockb
+!bun.lock
 !src
 !src/**
