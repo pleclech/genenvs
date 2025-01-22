@@ -1,6 +1,6 @@
 {
 	"name": "@pleclech/genenvs",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"scripts": {
 		"typecheck": "bunx --bun tsc",
 		"lint": "biome lint .",
@@ -35,5 +35,8 @@
 		"type": "git",
 		"url": "https://git-lab.atouchofcode.com/pub/libs/js",
 		"directory": "packages/genenvs"
+	},
+	"publishConfig": {
+		"@ep:registry": "https://git-lab.atouchofcode.com/api/v4/projects/145/packages/npm/"
 	}
 }
