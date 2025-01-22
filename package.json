@@ -1,0 +1,33 @@
+{
+	"name": "@pleclech/genenvs",
+	"version": "1.0.0",
+	"scripts": {
+		"typecheck": "bunx --bun tsc",
+		"lint": "biome lint .",
+		"lint:fix": "biome lint --apply .",
+		"format": "biome format .",
+		"format:fix": "biome format --write .",
+		"build": "bun build src/cli.ts --target=bun --outdir=./dist/ && tsc"
+	},
+	"dependencies": {
+		"arktype": "^2.0.0"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^1.9.4",
+		"@types/bun": "^1.1.18",
+		"biome": "^0.3.3"
+	},
+	"types": "./dist/cli.d.ts",
+	"license": "MIT",
+	"author": {
+		"name": "pleclech"
+	},
+	"module": "index.ts",
+	"type": "module",
+	"peerDependencies": {
+		"typescript": "^5.0.0"
+	},
+	"bin": {
+		"genenvs": "./dist/cli.js"
+	}
+}
