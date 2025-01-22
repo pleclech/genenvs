@@ -29,5 +29,10 @@
 	},
 	"bin": {
 		"genenvs": "./dist/cli.js"
+	},
+	"repository": {
+		"type": "git",
+		"url": "https://git-lab.atouchofcode.com/pub/libs/js",
+		"directory": "packages/genenvs"
 	}
 }
