@@ -3,3 +3,7 @@
 
 # except TS declaration files
 !*.d.ts
+
+bun.lock
+bun.lockb
+tsconfig.json
