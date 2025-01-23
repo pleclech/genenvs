@@ -9,7 +9,7 @@
 		"format:fix": "biome format --write .",
 		"ci:build": "bun install && bun run build",
 		"build": "bun build src/cli.ts --target=bun --outdir=./dist/ && tsc",
-		"ci:publish": "bun run ci:build && bun publish"
+		"ci:publish": "bun run ci:build && npm publish"
 	},
 	"dependencies": {
 		"arktype": "^2.0.0"
