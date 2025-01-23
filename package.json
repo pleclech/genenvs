@@ -1,6 +1,10 @@
 {
 	"name": "@atoc/genenvs",
-	"version": "1.0.4",
+	"version": "1.0.5",
+	"license": "MIT",
+	"author": {
+		"name": "pleclech"
+	},
 	"scripts": {
 		"typecheck": "bunx --bun tsc",
 		"lint": "biome lint .",
@@ -19,12 +23,9 @@
 		"@types/bun": "^1.1.18",
 		"biome": "^0.3.3"
 	},
+	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
-	"license": "MIT",
-	"author": {
-		"name": "pleclech"
-	},
-	"module": "index.ts",
+	"module": "./dist/index.js",
 	"type": "module",
 	"peerDependencies": {
 		"typescript": "^5.0.0"
