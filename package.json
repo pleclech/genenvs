@@ -8,7 +8,8 @@
 		"format": "biome format .",
 		"format:fix": "biome format --write .",
 		"ci:build": "bun install && bun run build",
-		"build": "bun build src/cli.ts --target=bun --outdir=./dist/ && tsc"
+		"build": "bun build src/cli.ts --target=bun --outdir=./dist/ && tsc",
+		"ci:publish": "bun run ci:build && bun publish"
 	},
 	"dependencies": {
 		"arktype": "^2.0.0"
@@ -37,6 +38,7 @@
 		"directory": "packages/genenvs"
 	},
 	"publishConfig": {
-		"@atoc:registry": "https://git-lab.atouchofcode.com/api/v4/groups/267/packages/npm/"
+		"access": "public",
+		"@atoc:registry": "https://git-lab.atouchofcode.com/api/v4/projects/148/packages/npm/"
 	}
 }
