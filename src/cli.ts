@@ -1,8 +1,12 @@
+#!/usr/bin/env bun
+
 import { ArkErrors } from "arktype";
 import type { FileSink } from "bun";
 
 import path from "node:path";
 import { mkdir } from "node:fs/promises";
+
+export { ArkErrors, type } from "arktype";
 
 export type Prettify<T> = {
 	[K in keyof T]: T[K];
@@ -342,8 +346,6 @@ export async function generateEnvByName(
 
 	return await generateEnv(dryRun, mod.config, "  ", absModFile, baseDir);
 }
-
-export { ArkErrors, type } from "arktype";
 
 if (import.meta.main) {
 	const argLen = process.argv.length;
