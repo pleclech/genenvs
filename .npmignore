@@ -1,0 +1,5 @@
+# ignore all TS files
+*.ts
+
+# except TS declaration files
+!*.d.ts
