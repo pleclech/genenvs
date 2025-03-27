@@ -1,21 +1,36 @@
 #!/usr/bin/env bun
 
 import { ArkErrors } from "arktype";
-import type { FileSink } from "bun";
 
 import path from "node:path";
 import { mkdir } from "node:fs/promises";
+import { serializeYamlObject } from "./yaml";
+import { serializeTomlObject } from "./toml";
+import { serializeEnvObject } from "./env";
+import { serializeJsObject, serializeJsValue } from "./js";
 
 export { ArkErrors, type } from "arktype";
 
+/**
+ * Utility type that flattens an object type by removing intersection types
+ * @template T - The type to prettify
+ */
 export type Prettify<T> = {
 	[K in keyof T]: T[K];
 } & {};
 
+/**
+ * Makes all properties in an object type optional recursively
+ * @template T - The type to make partially optional
+ */
 export type DeepPartial<T> = {
 	[P in keyof T]?: T[P] extends object ? DeepPartial<T[P]> : T[P];
 };
 
+/**
+ * Makes all properties in an object type optional and readonly recursively
+ * @template T - The type to make partially optional and readonly
+ */
 export type DeepPartialReadonly<T> = Readonly<{
 	[P in keyof T]?: T[P] extends object ? DeepPartial<T[P]> : T[P];
 }>;
@@ -33,19 +48,80 @@ type PathsToStringProps<T, K extends keyof T = keyof T> = K extends keyof T
 // Add leading dot and ensure paths are from actual properties
 type DotPaths<T> = `.${PathsToStringProps<T> & string}`;
 
+/**
+ * Configuration for exporting environment variables to files
+ * @template T - String literal type representing valid dot-notation paths
+ */
 type ExportConfig<T extends string> = {
+	/** Target filename to write to */
 	file: string;
+	/** List of directories where the file should be created */
 	dirs: string[];
-	keys: T[]; // Will be restricted to valid dot paths
+	/** List of environment variable keys to export */
+	keys: T[];
+	/** Optional header text to include in the generated file */
 	header?: string;
+	/** Optional prefix for environment variables */
+	prefix?: string;
 };
 
+/**
+ * Environment configuration object with methods to manage and export env vars
+ * @template T - Type of the environment object
+ */
 type ExportEnv<T extends Record<string, unknown>> = {
+	/** The environment object containing all variables */
 	env: T;
+	/** List of export configurations */
 	paths: Prettify<ExportConfig<DotPaths<T>>>[];
+	/** Method to update the environment object */
 	setEnv: (env: T) => void;
 };
 
+/**
+ * Gets an environment variable with type conversion
+ * @param name - Environment variable name
+ * @param defaultValue - Default value if env var is not set
+ * @returns The environment variable value or default value
+ */
+export function getEnvVar<T extends string | number | boolean>(
+	name: string,
+	defaultValue: T,
+): T {
+	const val = process.env[name];
+	if (val === undefined) {
+		return defaultValue;
+	}
+
+	switch (typeof defaultValue) {
+		case "number":
+			return (Number(val) || defaultValue) as T;
+		case "boolean":
+			return (val.toLowerCase() === "true" || val === "1") as T;
+		default:
+			return val as T;
+	}
+}
+
+/**
+ * Creates a lazy environment variable getter
+ * @param name - Environment variable name
+ * @param defaultValue - Default value if env var is not set
+ * @returns A function that returns the environment variable value
+ */
+export function envVar<T extends string | number | boolean>(
+	name: string,
+	defaultValue: T,
+): () => T {
+	return () => getEnvVar(name, defaultValue);
+}
+
+/**
+ * Removes specified character from the start of a string
+ * @param str - Input string
+ * @param char - Character to remove
+ * @returns String with leading character removed
+ */
 export function trimStart(str: string, char: string): string {
 	let _str = str;
 	while (_str.startsWith(char)) {
@@ -54,6 +130,12 @@ export function trimStart(str: string, char: string): string {
 	return _str;
 }
 
+/**
+ * Removes specified character from the end of a string
+ * @param str - Input string
+ * @param char - Character to remove
+ * @returns String with trailing character removed
+ */
 export function trimEnd(str: string, char: string): string {
 	let _str = str;
 	while (_str.endsWith(char)) {
@@ -62,6 +144,14 @@ export function trimEnd(str: string, char: string): string {
 	return _str;
 }
 
+/**
+ * Creates a configuration object for managing environment variables
+ * @template T - Type of the environment object
+ * @template R - Type of the export configuration
+ * @param env - Environment object
+ * @param paths - Export configurations
+ * @returns Environment configuration object
+ */
 export function makeConfig<
 	T extends Record<string, unknown>,
 	R extends Prettify<ExportConfig<DotPaths<T>>>,
@@ -78,6 +168,15 @@ export function makeConfig<
 	return r;
 }
 
+/**
+ * Creates an environment object by merging multiple partial configurations
+ * @template T - Type of the environment object
+ * @param schema - Validation schema function
+ * @param a - Base environment configuration
+ * @param rest - Additional partial configurations to merge
+ * @returns Validated and merged environment object
+ * @throws Error if validation fails
+ */
 export function makeEnv<T extends Readonly<Record<string, unknown>>>(
 	schema: (v: unknown) => T | ArkErrors,
 	a: DeepPartialReadonly<T>,
@@ -96,6 +195,11 @@ export function makeEnv<T extends Readonly<Record<string, unknown>>>(
 	return res;
 }
 
+/**
+ * Sorts dot-notation paths in a consistent order
+ * @param paths - Array of dot-notation paths
+ * @returns Sorted array of paths
+ */
 export function sortObjectPaths(paths: string[]): string[] {
 	return paths.sort((a, b) => {
 		const segmentsA = a.split(".");
@@ -115,6 +219,13 @@ export function sortObjectPaths(paths: string[]): string[] {
 	});
 }
 
+/**
+ * Retrieves a value from an object using a dot-notation path
+ * @param o - Source object
+ * @param paths - Array of path segments
+ * @returns Value at the specified path
+ * @throws Error if path is invalid
+ */
 function getValueFromPath(o: unknown, paths: string[]): unknown {
 	let p = o;
 
@@ -131,47 +242,109 @@ function getValueFromPath(o: unknown, paths: string[]): unknown {
 	return p;
 }
 
+/**
+ * Minimizes a set of dot-notation paths by removing redundant parent paths
+ * @param keys - Array of dot-notation paths
+ * @returns Minimized array of paths
+ *
+ * must preserve order of input keys
+ */
 export function minimizeKeys(keys: string[]): string[] {
 	if (keys.length <= 1) return keys;
-	const sortedKeys = sortObjectPaths(keys);
 
-	const ret = [] as string[];
+	// Remove leading dots, but track original indices and keys
+	const normalized = keys.map((key, index) => ({
+		original: key,
+		normalized: key.startsWith(".") ? key.substring(1) : key,
+		index,
+	}));
 
-	let prevKey = "";
-	for (let i = 0; i < sortedKeys.length; i++) {
-		const nextKey = sortedKeys[i];
+	// Track which keys should be included in final result
+	const include = new Array(keys.length).fill(true);
 
-		if (nextKey === "") continue;
+	// Find redundant keys in O(n²) but with early termination
+	for (let i = 0; i < normalized.length; i++) {
+		if (!include[i]) continue; // Skip already excluded keys
 
-		const subKey = nextKey.substring(0, prevKey.length);
+		const a = normalized[i].normalized;
+		const aPrefix = `${a}.`;
 
-		if (
-			prevKey === "" ||
-			nextKey[prevKey.length] !== "." ||
-			subKey !== prevKey
-		) {
-			prevKey = nextKey;
-			if (prevKey[0] === ".") {
-				ret.push(prevKey.substring(1));
-			} else {
-				ret.push(prevKey);
+		for (let j = 0; j < normalized.length; j++) {
+			if (i === j || !include[j]) continue;
+
+			const b = normalized[j].normalized;
+
+			// If a is a parent of b, mark b for exclusion
+			if (b.startsWith(aPrefix)) {
+				include[j] = false;
+			}
+			// If b is a parent of a, mark a for exclusion
+			else if (a.startsWith(`${b}.`)) {
+				include[i] = false;
+				break; // No need to check further pairs with a
 			}
 		}
 	}
 
-	return ret;
+	// Build result array preserving original order
+	return normalized
+		.filter((_, i) => include[i])
+		.sort((a, b) => a.index - b.index)
+		.map((item) => item.normalized);
 }
 
+interface SerializeOptions {
+	indent?: string;
+	format?: string;
+	prefix?: string;
+}
+
+function serializeObject(value: unknown, options: SerializeOptions): string {
+	if (typeof value !== "object" || value === null) {
+		return serializeJsValue(value);
+	}
+
+	const obj = value as Record<string, unknown>;
+	switch (options.format) {
+		case "JS":
+			return serializeJsObject(Object.entries(obj), options);
+		case "YAML":
+			return serializeYamlObject(obj, options.indent || "");
+		case "TOML":
+			return serializeTomlObject(obj);
+		case "ENV":
+			return serializeEnvObject(Object.entries(obj), options);
+		default:
+			throw new Error(`Unsupported format: ${options.format}`);
+	}
+}
+
+// Define a common interface for writers
+interface Writer {
+	write(chunk: string): boolean | number | Promise<number>;
+}
+
+/**
+ * Generates environment variable files based on configuration
+ * @template T - Type of the environment object
+ * @param dryRun - If true, only simulates file generation
+ * @param _config - Environment configuration
+ * @param fileIndent - Indentation string for generated files
+ * @param modFIlename - Module filename
+ * @param baseDir - Base directory for file generation
+ * @param testWriter - Optional writer for testing (used instead of Bun.stdout in dry run)
+ */
 export async function generateEnv<T extends Record<string, unknown>>(
 	dryRun: boolean,
 	_config: Prettify<ExportEnv<T>>,
 	fileIndent: string,
 	modFIlename: string,
 	baseDir: string,
+	testWriter?: Writer,
 ) {
 	const parentDir = path.dirname(baseDir);
 
-	const files: Record<string, FileSink> = {};
+	const files: Record<string, Writer> = {};
 
 	const filesContext: Record<
 		string,
@@ -188,7 +361,7 @@ export async function generateEnv<T extends Record<string, unknown>>(
 			fileExt = path.basename(file);
 		}
 
-		let fileType: "JS" | "ENV" | "YAML" | "none" = "none";
+		let fileType: "JS" | "ENV" | "YAML" | "TOML" | "none" = "none";
 		let commentPrefix = "";
 
 		switch (fileExt) {
@@ -206,8 +379,12 @@ export async function generateEnv<T extends Record<string, unknown>>(
 				fileType = "YAML";
 				commentPrefix = "# ";
 				break;
+			case ".toml":
+				fileType = "TOML";
+				commentPrefix = "# ";
+				break;
 			default:
-				throw new Error(`unknow extension ${fileExt} for ${file}`);
+				throw new Error(`unknown extension ${fileExt} for ${file}`);
 		}
 
 		const keys = minimizeKeys(config.keys);
@@ -224,7 +401,7 @@ export async function generateEnv<T extends Record<string, unknown>>(
 			const initialized = !!writer;
 
 			if (!initialized) {
-				const absDir = path.dirname(absPath); // check that we are not going out of the parent directory
+				const absDir = path.dirname(absPath);
 				if (!absDir.startsWith(parentDir)) {
 					throw new Error(
 						`in file "${modFIlename}" path <${dir}> resolving to <${absPath}> must be inside <${parentDir}>`,
@@ -235,9 +412,13 @@ export async function generateEnv<T extends Record<string, unknown>>(
 					await mkdir(absDir, { recursive: true });
 				}
 
-				const file = dryRun ? Bun.stdout : Bun.file(absPath);
-				Bun.write(file, "");
-				writer = file.writer();
+				if (dryRun) {
+					writer = testWriter ?? Bun.stdout;
+				} else {
+					const bunFile = Bun.file(absPath);
+					await Bun.write(bunFile, "");
+					writer = bunFile.writer();
+				}
 
 				console.log(`creating env file: ${absPath}`);
 
@@ -266,18 +447,21 @@ export async function generateEnv<T extends Record<string, unknown>>(
 			}
 
 			let jsObject: Record<string, unknown> | null = null;
+			let tomlObject: Record<string, unknown> | null = null;
 
 			for (const key of keys) {
 				const objPaths = key.split(".");
-				const value = getValueFromPath(_config.env, [...objPaths]);
+				// Remove empty segments (from leading/trailing dots)
+				const cleanPaths = objPaths.filter((p) => p !== "");
+				const value = getValueFromPath(_config.env, [...cleanPaths]);
 				switch (fileType) {
 					case "JS":
 						{
-							jsObject = {} as Record<string, unknown>;
+							if (!jsObject) jsObject = {};
 							let childObject = jsObject;
-							const lastKey = objPaths.pop();
-							for (const objPath of objPaths) {
-								const nextObject = (childObject?.[objPath] ?? {}) as Record<
+							const lastKey = cleanPaths.pop();
+							for (const objPath of cleanPaths) {
+								const nextObject = (childObject[objPath] ?? {}) as Record<
 									string,
 									unknown
 								>;
@@ -289,46 +473,83 @@ export async function generateEnv<T extends Record<string, unknown>>(
 						break;
 					case "ENV":
 						{
-							const envKey = objPaths.join("_").toUpperCase();
-							const envValue =
-								typeof value === "string" ? value : JSON.stringify(value);
-							writer.write(`${envKey}=${envValue}\n`);
+							// For ENV format, we need to handle nested objects differently
+							// We want to flatten the object structure into environment variables
+							const envValue = serializeEnvObject(
+								[[cleanPaths.join("_"), value]],
+								{
+									format: "ENV",
+									indent: "",
+									prefix: config.prefix,
+								},
+							);
+							writer.write(envValue);
+							writer.write("\n");
 						}
 						break;
 					case "YAML":
 						{
-							const lastKey = objPaths.pop();
-							let groupName = "";
-							let sIndent = "";
-							for (const objPath of objPaths) {
-								groupName = `${groupName}.${objPath}`;
-								if (!fileContext.groupNameWritten[groupName]) {
-									writer.write(`${sIndent}${objPath}:\n`);
-									fileContext.groupNameWritten[groupName] = true;
-								}
-								sIndent += fileIndent;
+							// For YAML format, we want to maintain the object structure
+							// but ensure proper formatting
+							const key = cleanPaths[cleanPaths.length - 1];
+							writer.write(
+								serializeObject(
+									{ [key]: value },
+									{ format: "YAML", indent: "" },
+								),
+							);
+							writer.write("\n"); // Add newline between different keys
+						}
+						break;
+					case "TOML":
+						{
+							if (!tomlObject) tomlObject = {};
+							let current = tomlObject;
+							const lastKey = cleanPaths[cleanPaths.length - 1];
+							const parentPaths = cleanPaths.slice(0, -1);
+							for (const objPath of parentPaths) {
+								current[objPath] = current[objPath] || {};
+								current = current[objPath] as Record<string, unknown>;
 							}
-							let jsValue = JSON.stringify(value, null, sIndent + fileIndent);
-							jsValue = `${jsValue.substring(0, jsValue.length - 1)}${sIndent}}`;
-							writer.write(`${sIndent}${lastKey}: ${jsValue}\n`);
+							current[lastKey] = value;
 						}
 						break;
 				}
 			}
 
-			if (jsObject !== null) {
-				writer.write(
-					`export const env = ${JSON.stringify(jsObject, null, fileIndent)}`,
-				);
-				if (fileExt === ".ts") {
-					writer.write(" as const");
+			// Write the complete JS object at once
+			if (jsObject) {
+				const output = serializeObject(jsObject, {
+					format: "JS",
+					indent: fileIndent,
+				});
+				if (output.trim() !== "") {
+					writer.write(output);
+					writer.write("\n");
 				}
-				writer.write(";");
+			}
+
+			// Write the complete TOML object at once
+			if (tomlObject) {
+				const output = serializeObject(tomlObject, {
+					format: "TOML",
+					indent: "",
+				});
+				if (output.trim() !== "") {
+					writer.write(output);
+					writer.write("\n");
+				}
 			}
 		}
 	}
 }
 
+/**
+ * Generates environment variable files for a named configuration
+ * @param dryRun - If true, only simulates file generation
+ * @param envName - Name of the environment configuration
+ * @param baseDir - Base directory for file generation
+ */
 export async function generateEnvByName(
 	dryRun: boolean,
 	envName: string,
@@ -347,30 +568,151 @@ export async function generateEnvByName(
 	return await generateEnv(dryRun, mod.config, "  ", absModFile, baseDir);
 }
 
-if (import.meta.main) {
-	const argLen = process.argv.length;
-	const p1 = process.argv[2];
-	switch (p1) {
-		// case "create":
-		// 	if (argLen < 4 || argLen > 5) {
-		// 		throw new Error(
-		// 			`create expect the env name as argument. (ex.: "dev") and optionally the parent env name. (ex.: "base")`,
-		// 		);
-		// 	}
-		// 	await create(process.argv[3], process.argv?.[4]);
-		// 	break;
-		case "generate": {
-			if (argLen < 4 || argLen > 5) {
+type CliOptions = {
+	dryRun: boolean;
+	cwd: string;
+};
+
+type CliCommand = {
+	name: string;
+	description: string;
+	options: CliOptions;
+	args: string[];
+};
+
+function printHelp() {
+	console.log(`
+genenvs - Environment Configuration Generator
+
+Usage:
+  genenvs [command] [options] [arguments]
+
+Commands:
+  generate <env-name>    Generate environment configuration files
+  help                   Show this help message
+
+Options:
+  --dry-run             Show what would be generated without writing files
+  --cwd <path>          Change the working directory (default: current directory)
+
+Examples:
+  genenvs generate dev                    Generate dev environment config
+  genenvs generate prod --dry-run         Preview prod environment config
+  genenvs generate dev --cwd ./project    Generate in specific directory
+`);
+}
+
+function parseCliArgs(args: string[]): CliCommand {
+	const options: CliOptions = {
+		dryRun: false,
+		cwd: process.cwd(),
+	};
+	const command = args[0];
+	const parsedArgs: string[] = [];
+
+	for (let i = 1; i < args.length; i++) {
+		const arg = args[i];
+		switch (arg) {
+			case "--dry-run":
+				options.dryRun = true;
+				break;
+			case "--cwd":
+				i++;
+				if (i >= args.length) {
+					throw new Error("--cwd requires a directory path");
+				}
+				options.cwd = args[i];
+				break;
+			case "--help":
+			case "-h":
+				return { name: "help", description: "Show help", options, args: [] };
+			default:
+				parsedArgs.push(arg);
+		}
+	}
+
+	switch (command) {
+		case "generate":
+			if (parsedArgs.length !== 1) {
 				throw new Error(
-					`generate expect the env name as argument and optional --dry-run flag. (ex.: "dev" --dry-run)`,
+					"generate command requires exactly one argument: the environment name",
 				);
 			}
-			const envName = process.argv[3];
-			const dryRun = process.argv[4] === "--dry-run";
-			await generateEnvByName(dryRun, envName, process.cwd());
-			break;
-		}
+			return {
+				name: "generate",
+				description: "Generate environment configuration",
+				options,
+				args: parsedArgs,
+			};
+		case "help":
+			return { name: "help", description: "Show help", options, args: [] };
 		default:
-			throw new Error(`invalid command "${p1}"`);
+			throw new Error(
+				`Unknown command: ${command}\nUse 'genenvs help' to see available commands`,
+			);
 	}
+}
+
+/**
+ * Validates and resolves a directory path
+ * @param dir - Directory path to validate
+ * @returns Absolute path to the directory
+ * @throws Error if directory is invalid
+ */
+async function validateDirectory(dir: string): Promise<string> {
+	const absPath = path.resolve(dir);
+	try {
+		const stat = await Bun.file(absPath).stat();
+		if (!stat.isDirectory()) {
+			throw new Error(`Path is not a directory: ${dir}`);
+		}
+		return absPath;
+	} catch (error) {
+		if (error instanceof Error) {
+			throw error;
+		}
+		throw new Error(`Invalid directory path: ${dir}`);
+	}
+}
+
+async function runCli() {
+	try {
+		const args = process.argv.slice(2);
+		if (args.length === 0) {
+			printHelp();
+			process.exit(1);
+		}
+
+		const command = parseCliArgs(args);
+
+		// Validate and change directory if --cwd is specified
+		if (command.options.cwd !== process.cwd()) {
+			const targetDir = await validateDirectory(command.options.cwd);
+			process.chdir(targetDir);
+			console.log(`Changed working directory to: ${targetDir}`);
+		}
+
+		switch (command.name) {
+			case "help":
+				printHelp();
+				break;
+			case "generate":
+				await generateEnvByName(
+					command.options.dryRun,
+					command.args[0],
+					process.cwd(), // Now using the new working directory
+				);
+				break;
+		}
+	} catch (error) {
+		console.error(
+			"Error:",
+			error instanceof Error ? error.message : String(error),
+		);
+		process.exit(1);
+	}
+}
+
+if (import.meta.main) {
+	runCli();
 }
