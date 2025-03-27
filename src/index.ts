@@ -55,6 +55,8 @@ type DotPaths<T> = `.${PathsToStringProps<T> & string}`;
 type ExportConfig<T extends string> = {
 	/** Target filename to write to */
 	file: string;
+	/** List of other files to write to */
+	files?: string[];
 	/** List of directories where the file should be created */
 	dirs: string[];
 	/** List of environment variable keys to export */
@@ -155,8 +157,19 @@ export function trimEnd(str: string, char: string): string {
 export function makeConfig<
 	T extends Record<string, unknown>,
 	R extends Prettify<ExportConfig<DotPaths<T>>>,
->(env: T, ...paths: Array<R>): Prettify<ExportEnv<T>> {
-	// Implementation here
+>(env: T, ..._paths: Array<R>): Prettify<ExportEnv<T>> {
+	const paths = [..._paths];
+
+	// if files is not empty we need to append new paths to the existing ones using the same keys and replacing each time the file field
+	for (const p of paths) {
+		if (p.files && p.files.length > 0) {
+			for (const f of p.files) {
+				paths.push({ ...p, file: f, files: undefined });
+			}
+			p.files = undefined;
+		}
+	}
+
 	const r = {
 		env,
 		paths,
