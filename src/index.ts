@@ -67,11 +67,17 @@ type ExportConfig<T extends string> = {
 	prefix?: string;
 };
 
+type ExportEnvSchema = Record<string, unknown> & {
+	$schema: {
+		configure: () => { json: { required?: Field[]; optional?: Field[] } };
+	};
+};
+
 /**
  * Environment configuration object with methods to manage and export env vars
  * @template T - Type of the environment object
  */
-type ExportEnv<T extends Record<string, unknown>> = {
+type ExportEnv<T extends ExportEnvSchema> = {
 	/** The environment object containing all variables */
 	env: T;
 	/** List of export configurations */
@@ -155,7 +161,7 @@ export function trimEnd(str: string, char: string): string {
  * @returns Environment configuration object
  */
 export function makeConfig<
-	T extends Record<string, unknown>,
+	T extends ExportEnvSchema,
 	R extends Prettify<ExportConfig<DotPaths<T>>>,
 >(env: T, ..._paths: Array<R>): Prettify<ExportEnv<T>> {
 	const paths = [..._paths];
@@ -190,11 +196,14 @@ export function makeConfig<
  * @returns Validated and merged environment object
  * @throws Error if validation fails
  */
-export function makeEnv<T extends Readonly<Record<string, unknown>>>(
+export function makeEnv<T extends Record<string, unknown>>(
 	schema: (v: unknown) => T | ArkErrors,
 	a: DeepPartialReadonly<T>,
 	...rest: DeepPartialReadonly<T>[]
-): Readonly<T> {
+): Prettify<Readonly<T & ExportEnvSchema>> {
+	// @ts-ignore
+	// biome-ignore lint/performance/noDelete: <explanation>
+	delete a.$schema;
 	const tmp = structuredClone(a);
 	for (const b of rest) {
 		Object.assign(tmp, b);
@@ -205,7 +214,8 @@ export function makeEnv<T extends Readonly<Record<string, unknown>>>(
 		throw new Error(res.summary);
 	}
 
-	return res;
+	(res as T & { $schema: typeof schema }).$schema = schema;
+	return res as Prettify<Readonly<T & ExportEnvSchema>>;
 }
 
 /**
@@ -308,8 +318,9 @@ export function minimizeKeys(keys: string[]): string[] {
 
 interface SerializeOptions {
 	indent?: string;
-	format?: string;
+	format?: "JS" | "TS" | "YAML" | "TOML" | "ENV";
 	prefix?: string;
+	descriptions?: Record<string, string>;
 }
 
 function serializeObject(value: unknown, options: SerializeOptions): string {
@@ -320,11 +331,16 @@ function serializeObject(value: unknown, options: SerializeOptions): string {
 	const obj = value as Record<string, unknown>;
 	switch (options.format) {
 		case "JS":
-			return serializeJsObject(Object.entries(obj), options);
+		case "TS":
+			return serializeJsObject(options.format, Object.entries(obj), options);
 		case "YAML":
-			return serializeYamlObject(obj, options.indent || "");
+			return serializeYamlObject(
+				obj,
+				options.indent || "",
+				options.descriptions,
+			);
 		case "TOML":
-			return serializeTomlObject(obj);
+			return serializeTomlObject(obj, options.descriptions);
 		case "ENV":
 			return serializeEnvObject(Object.entries(obj), options);
 		default:
@@ -337,6 +353,41 @@ interface Writer {
 	write(chunk: string): boolean | number | Promise<number>;
 }
 
+type Field = {
+	key: string;
+	value?: {
+		required?: Field[];
+		optional?: Field[];
+		meta?: string;
+	};
+};
+
+export function getSchemaDescriptions(schema: {
+	configure: () => { json: { required?: Field[]; optional?: Field[] } };
+}) {
+	const descriptions: Record<string, string> = {};
+	const conf = schema.configure();
+	const { required = [], optional = [] } = conf.json;
+
+	function processFields(fields: Field[], prefix = "") {
+		for (const field of fields) {
+			const fullKey = prefix ? `${prefix}.${field.key}` : field.key;
+
+			// Get description if available
+			if (field.value?.meta) {
+				descriptions[fullKey] = field.value.meta;
+			}
+
+			const { required = [], optional = [] } = field.value || {};
+			const nestedFields = [...required, ...optional];
+			processFields(nestedFields, fullKey);
+		}
+	}
+
+	processFields([...required, ...optional]);
+	return descriptions;
+}
+
 /**
  * Generates environment variable files based on configuration
  * @template T - Type of the environment object
@@ -347,13 +398,14 @@ interface Writer {
  * @param baseDir - Base directory for file generation
  * @param testWriter - Optional writer for testing (used instead of Bun.stdout in dry run)
  */
-export async function generateEnv<T extends Record<string, unknown>>(
+export async function generateEnv<T extends ExportEnvSchema>(
 	dryRun: boolean,
 	_config: Prettify<ExportEnv<T>>,
 	fileIndent: string,
 	modFIlename: string,
 	baseDir: string,
 	testWriter?: Writer,
+	noEnvComments = false,
 ) {
 	const parentDir = path.dirname(baseDir);
 
@@ -374,13 +426,16 @@ export async function generateEnv<T extends Record<string, unknown>>(
 			fileExt = path.basename(file);
 		}
 
-		let fileType: "JS" | "ENV" | "YAML" | "TOML" | "none" = "none";
+		let fileType: "JS" | "TS" | "ENV" | "YAML" | "TOML" | "none" = "none";
 		let commentPrefix = "";
 
 		switch (fileExt) {
 			case ".js":
-			case ".ts":
 				fileType = "JS";
+				commentPrefix = "// ";
+				break;
+			case ".ts":
+				fileType = "TS";
 				commentPrefix = "// ";
 				break;
 			case ".env":
@@ -443,24 +498,28 @@ export async function generateEnv<T extends Record<string, unknown>>(
 
 				filesContext[absPath] = fileContext;
 
-				let header = `file generated on: ${new Date()} - do not edit all modification will be lost !\n`;
+				if (!noEnvComments) {
+					let header = `file generated on: ${new Date()} - do not edit all modification will be lost !\n`;
 
-				if (config.header) {
-					header = `${header}\n${config.header}`;
-				}
-				const tmp = header.split("\n");
-				for (let line of tmp) {
-					line = line.trimEnd();
-					if (line === "") {
-						writer.write("\n");
-					} else {
-						writer.write(`${commentPrefix}${line.trimEnd()}\n`);
+					if (config.header) {
+						header = `${header}\n${config.header}`;
+					}
+					const tmp = header.split("\n");
+					for (let line of tmp) {
+						line = line.trimEnd();
+						if (line === "") {
+							writer.write("\n");
+						} else {
+							writer.write(`${commentPrefix}${line.trimEnd()}\n`);
+						}
 					}
 				}
 			}
 
 			let jsObject: Record<string, unknown> | null = null;
 			let tomlObject: Record<string, unknown> | null = null;
+
+			const descriptions = getSchemaDescriptions(_config.env.$schema);
 
 			for (const key of keys) {
 				const objPaths = key.split(".");
@@ -469,6 +528,7 @@ export async function generateEnv<T extends Record<string, unknown>>(
 				const value = getValueFromPath(_config.env, [...cleanPaths]);
 				switch (fileType) {
 					case "JS":
+					case "TS":
 						{
 							if (!jsObject) jsObject = {};
 							let childObject = jsObject;
@@ -494,6 +554,8 @@ export async function generateEnv<T extends Record<string, unknown>>(
 									format: "ENV",
 									indent: "",
 									prefix: config.prefix,
+									descriptions,
+									noComments: noEnvComments,
 								},
 							);
 							writer.write(envValue);
@@ -508,7 +570,7 @@ export async function generateEnv<T extends Record<string, unknown>>(
 							writer.write(
 								serializeObject(
 									{ [key]: value },
-									{ format: "YAML", indent: "" },
+									{ format: "YAML", indent: "", descriptions },
 								),
 							);
 							writer.write("\n"); // Add newline between different keys
@@ -533,8 +595,9 @@ export async function generateEnv<T extends Record<string, unknown>>(
 			// Write the complete JS object at once
 			if (jsObject) {
 				const output = serializeObject(jsObject, {
-					format: "JS",
+					format: fileType,
 					indent: fileIndent,
+					descriptions,
 				});
 				if (output.trim() !== "") {
 					writer.write(output);
@@ -547,6 +610,7 @@ export async function generateEnv<T extends Record<string, unknown>>(
 				const output = serializeObject(tomlObject, {
 					format: "TOML",
 					indent: "",
+					descriptions,
 				});
 				if (output.trim() !== "") {
 					writer.write(output);
@@ -567,6 +631,7 @@ export async function generateEnvByName(
 	dryRun: boolean,
 	envName: string,
 	baseDir: string,
+	noEnvComments: boolean,
 ) {
 	const modName = `${envName}.env.ts`;
 	const modPath = path.join(baseDir, modName);
@@ -578,12 +643,21 @@ export async function generateEnvByName(
 
 	const absModFile = path.resolve(path.join(modPath));
 
-	return await generateEnv(dryRun, mod.config, "  ", absModFile, baseDir);
+	return await generateEnv(
+		dryRun,
+		mod.config,
+		"  ",
+		absModFile,
+		baseDir,
+		undefined,
+		noEnvComments,
+	);
 }
 
 type CliOptions = {
 	dryRun: boolean;
 	cwd: string;
+	noEnvComments: boolean;
 };
 
 type CliCommand = {
@@ -607,6 +681,7 @@ Commands:
 Options:
   --dry-run             Show what would be generated without writing files
   --cwd <path>          Change the working directory (default: current directory)
+  --no-env-comments     Generate .env files without comments or headers
 
 Examples:
   genenvs generate dev                    Generate dev environment config
@@ -619,6 +694,7 @@ function parseCliArgs(args: string[]): CliCommand {
 	const options: CliOptions = {
 		dryRun: false,
 		cwd: process.cwd(),
+		noEnvComments: false,
 	};
 	const command = args[0];
 	const parsedArgs: string[] = [];
@@ -635,6 +711,9 @@ function parseCliArgs(args: string[]): CliCommand {
 					throw new Error("--cwd requires a directory path");
 				}
 				options.cwd = args[i];
+				break;
+			case "--no-env-comments":
+				options.noEnvComments = true;
 				break;
 			case "--help":
 			case "-h":
@@ -713,7 +792,8 @@ async function runCli() {
 				await generateEnvByName(
 					command.options.dryRun,
 					command.args[0],
-					process.cwd(), // Now using the new working directory
+					process.cwd(),
+					command.options.noEnvComments,
 				);
 				break;
 		}

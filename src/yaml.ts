@@ -30,11 +30,19 @@ function convertYamlArray(
 	array: unknown[],
 	currentIndent: string,
 	indent: string,
+	descriptions?: Record<string, string>,
+	parentPath = "",
 ): string[] {
 	const lines: string[] = [];
 	const childIndent = currentIndent + indent;
 	for (const item of array) {
-		const itemLines = convertYamlValue(item, childIndent, indent);
+		const itemLines = convertYamlValue(
+			item,
+			childIndent,
+			indent,
+			descriptions,
+			parentPath,
+		);
 		const firstLine = `${currentIndent}- ${itemLines[0].substring(childIndent.length)}`;
 		lines.push(firstLine);
 		lines.push(...itemLines.slice(1));
@@ -46,12 +54,26 @@ function convertYamlObject(
 	obj: object,
 	currentIndent: string,
 	indent: string,
+	descriptions?: Record<string, string>,
+	parentPath = "",
 ): string[] {
 	const lines: string[] = [];
 	const childIndent = currentIndent + indent;
 	const entries = Object.entries(obj);
 	for (const [key, value] of entries) {
-		const valueLines = convertYamlValue(value, childIndent, indent);
+		const fullPath = parentPath ? `${parentPath}.${key}` : key;
+		const description = descriptions?.[fullPath];
+		if (description) {
+			lines.push(`${currentIndent}# ${description}`);
+		}
+
+		const valueLines = convertYamlValue(
+			value,
+			childIndent,
+			indent,
+			descriptions,
+			fullPath,
+		);
 		if (isNotScalar(value)) {
 			lines.push(`${currentIndent}${quoteYamlKey(key)}:`);
 			lines.push(...valueLines);
@@ -68,6 +90,8 @@ function convertYamlValue(
 	value: unknown,
 	currentIndent: string,
 	indent: string,
+	descriptions?: Record<string, string>,
+	parentPath = "",
 ): string[] {
 	const scalar = yamlScalarToString(value);
 	if (scalar !== null) {
@@ -75,12 +99,24 @@ function convertYamlValue(
 	}
 
 	if (Array.isArray(value)) {
-		return convertYamlArray(value, currentIndent, indent);
+		return convertYamlArray(
+			value,
+			currentIndent,
+			indent,
+			descriptions,
+			parentPath,
+		);
 	}
 
 	if (typeof value === "object") {
-		// biome-ignore lint/style/noNonNullAssertion: <explanation>
-		return convertYamlObject(value!, currentIndent, indent);
+		return convertYamlObject(
+			// biome-ignore lint/style/noNonNullAssertion: <explanation>
+			value!,
+			currentIndent,
+			indent,
+			descriptions,
+			parentPath,
+		);
 	}
 
 	return [`${currentIndent}null`];
@@ -92,7 +128,11 @@ function convertYamlValue(
  * @param currentIndent - The current indentation string
  * @returns The serialized YAML string
  */
-export function serializeYamlObject(obj: unknown, currentIndent = ""): string {
-	const lines = convertYamlValue(obj, currentIndent, "  ");
+export function serializeYamlObject(
+	obj: unknown,
+	currentIndent = "",
+	descriptions?: Record<string, string>,
+): string {
+	const lines = convertYamlValue(obj, currentIndent, "  ", descriptions);
 	return lines.join("\n");
 }

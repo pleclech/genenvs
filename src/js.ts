@@ -2,6 +2,7 @@ const INDENT = "  ";
 
 interface SerializeOptions {
 	indent?: string;
+	descriptions?: Record<string, string>;
 }
 
 /**
@@ -36,6 +37,8 @@ function formatObject(
 	obj: Record<string, unknown>,
 	indent = INDENT,
 	level = 0,
+	descriptions?: Record<string, string>,
+	parentPath = "", // Add parent path tracking
 ): string {
 	const entries = Object.entries(obj);
 	if (entries.length === 0) return "{}";
@@ -44,11 +47,20 @@ function formatObject(
 	const childIndent = indent.repeat(level + 1);
 
 	const items = entries.map(([key, value]) => {
+		const fullPath = parentPath ? `${parentPath}.${key}` : key;
+		const description = descriptions?.[fullPath];
+		const comment = description ? `// ${description}\n` : "";
 		const valueStr =
 			typeof value === "object" && value !== null && !Array.isArray(value)
-				? formatObject(value as Record<string, unknown>, indent, level + 1)
+				? formatObject(
+						value as Record<string, unknown>,
+						indent,
+						level + 1,
+						descriptions,
+						fullPath,
+					)
 				: valueToString(value);
-		return `${childIndent}${key}: ${valueStr}`;
+		return `${comment}${childIndent}${key}: ${valueStr}`;
 	});
 
 	return `{\n${items.join(",\n")}\n${baseIndent}}`;
@@ -79,9 +91,16 @@ export function serializeJsValue(
  * @returns The serialized JavaScript string
  */
 export function serializeJsObject(
+	format: "JS" | "TS",
 	entries: [string, unknown][],
 	options?: SerializeOptions,
 ): string {
 	const obj = Object.fromEntries(entries);
-	return `export default ${formatObject(obj, options?.indent || INDENT)};`;
+	const eol = format === "TS" ? " as const" : "";
+	return `export default ${formatObject(
+		obj,
+		options?.indent || INDENT,
+		0,
+		options?.descriptions,
+	)}${eol};`;
 }

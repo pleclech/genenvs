@@ -2,6 +2,8 @@ interface SerializeOptions {
 	indent?: string;
 	format?: string;
 	prefix?: string;
+	descriptions?: Record<string, string>;
+	noComments?: boolean;
 }
 
 function serializeEnvValue(value: unknown): string {
@@ -54,10 +56,19 @@ export function serializeEnvObject(
 	const obj = Object.fromEntries(entries);
 	const flattened = flattenObject(obj);
 	const lines: string[] = [];
+	const descriptions = options.descriptions;
 
 	for (const [key, value] of Object.entries(flattened)) {
 		const prefix = options.prefix ? `${options.prefix}_` : "";
-		lines.push(`${prefix}${key.toUpperCase()}=${serializeEnvValue(value)}`);
+		let comment = "";
+		if (!options.noComments) {
+			const path = key.split("_").join(".");
+			const description = descriptions?.[path];
+			comment = description ? `# ${description}\n` : "";
+		}
+		lines.push(
+			`${comment}${prefix}${key.toUpperCase()}=${serializeEnvValue(value)}`,
+		);
 	}
 
 	return lines.join("\n");

@@ -34,6 +34,7 @@ function serializeTomlInlineObject(obj: TomlObject): string {
 
 function buildTomlStructure(
 	obj: Record<string, unknown>,
+	descriptions?: Record<string, string>,
 ): Map<string, string[]> {
 	const sections = new Map<string, string[]>();
 
@@ -59,7 +60,9 @@ function buildTomlStructure(
 			} else {
 				// Add value to current section
 				const section = sections.get(path) || [];
-				section.push(`${key} = ${serializeTomlValue(val)}`);
+				const description = descriptions?.[newPath];
+				const comment = description ? `# ${description}\n` : "";
+				section.push(`${comment}${key} = ${serializeTomlValue(val)}`);
 				sections.set(path, section);
 			}
 		}
@@ -74,8 +77,11 @@ function buildTomlStructure(
  * @param obj - The object to serialize
  * @returns The serialized TOML string
  */
-export function serializeTomlObject(obj: Record<string, unknown>): string {
-	const sections = buildTomlStructure(obj);
+export function serializeTomlObject(
+	obj: Record<string, unknown>,
+	descriptions?: Record<string, string>,
+): string {
+	const sections = buildTomlStructure(obj, descriptions);
 	const output: string[] = [];
 
 	// Sort sections by path depth and name
