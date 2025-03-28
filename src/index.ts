@@ -36,7 +36,10 @@ export type DeepPartialReadonly<T> = Readonly<{
 }>;
 
 // Get all valid paths from an object type
-type PathsToStringProps<T, K extends keyof T = keyof T> = K extends keyof T
+export type PathsToStringProps<
+	T,
+	K extends keyof T = keyof T,
+> = K extends keyof T
 	? T[K] extends object
 		? // biome-ignore lint/suspicious/noExplicitAny: <explanation>
 			T[K] extends any[]
@@ -46,7 +49,7 @@ type PathsToStringProps<T, K extends keyof T = keyof T> = K extends keyof T
 	: never;
 
 // Add leading dot and ensure paths are from actual properties
-type DotPaths<T> = `.${PathsToStringProps<T> & string}`;
+export type DotPaths<T> = `.${PathsToStringProps<T> & string}`;
 
 /**
  * Configuration for exporting environment variables to files
