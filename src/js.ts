@@ -1,8 +1,12 @@
 const INDENT = "  ";
 
+type JsMeta = {
+	description: string;
+};
+
 interface SerializeOptions {
 	indent?: string;
-	descriptions?: Record<string, string>;
+	descriptions?: Record<string, JsMeta>;
 }
 
 /**
@@ -37,7 +41,7 @@ function formatObject(
 	obj: Record<string, unknown>,
 	indent = INDENT,
 	level = 0,
-	descriptions?: Record<string, string>,
+	descriptions?: Record<string, JsMeta>,
 	parentPath = "", // Add parent path tracking
 ): string {
 	const entries = Object.entries(obj);
@@ -48,7 +52,7 @@ function formatObject(
 
 	const items = entries.map(([key, value]) => {
 		const fullPath = parentPath ? `${parentPath}.${key}` : key;
-		const description = descriptions?.[fullPath];
+		const { description } = descriptions?.[fullPath] ?? {};
 		const comment = description ? `// ${description}\n` : "";
 		const valueStr =
 			typeof value === "object" && value !== null && !Array.isArray(value)
@@ -73,11 +77,7 @@ function formatObject(
  * @param isRoot - Whether this is the root level object (unused in new implementation)
  * @returns The serialized JavaScript string
  */
-export function serializeJsValue(
-	value: unknown,
-	indent = "",
-	isRoot = false,
-): string {
+export function serializeJsValue(value: unknown, indent = ""): string {
 	if (typeof value === "object" && value !== null && !Array.isArray(value)) {
 		return formatObject(value as Record<string, unknown>, indent || INDENT);
 	}

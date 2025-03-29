@@ -1,8 +1,12 @@
+type EnvMeta = {
+	description: string;
+};
+
 interface SerializeOptions {
 	indent?: string;
 	format?: string;
 	prefix?: string;
-	descriptions?: Record<string, string>;
+	descriptions?: Record<string, EnvMeta>;
 	noComments?: boolean;
 }
 
@@ -63,7 +67,7 @@ export function serializeEnvObject(
 		let comment = "";
 		if (!options.noComments) {
 			const path = key.split("_").join(".");
-			const description = descriptions?.[path];
+			const { description } = descriptions?.[path] ?? {};
 			comment = description ? `# ${description}\n` : "";
 		}
 		lines.push(

@@ -8,6 +8,15 @@ import { serializeYamlObject } from "./yaml";
 import { serializeTomlObject } from "./toml";
 import { serializeEnvObject } from "./env";
 import { serializeJsObject, serializeJsValue } from "./js";
+import { file, Glob } from "bun";
+
+declare global {
+	interface ArkEnv {
+		meta(): {
+			secret?: boolean;
+		};
+	}
+}
 
 export { ArkErrors, type } from "arktype";
 
@@ -56,6 +65,8 @@ export type DotPaths<T> = `.${PathsToStringProps<T> & string}`;
  * @template T - String literal type representing valid dot-notation paths
  */
 type ExportConfig<T extends string> = {
+	/** Project name */
+	project?: string;
 	/** Target filename to write to */
 	file: string;
 	/** List of other files to write to */
@@ -323,7 +334,7 @@ interface SerializeOptions {
 	indent?: string;
 	format?: "JS" | "TS" | "YAML" | "TOML" | "ENV";
 	prefix?: string;
-	descriptions?: Record<string, string>;
+	descriptions?: Record<string, { description: string; secret: boolean }>;
 }
 
 function serializeObject(value: unknown, options: SerializeOptions): string {
@@ -368,7 +379,8 @@ type Field = {
 export function getSchemaDescriptions(schema: {
 	configure: () => { json: { required?: Field[]; optional?: Field[] } };
 }) {
-	const descriptions: Record<string, string> = {};
+	const descriptions: Record<string, { description: string; secret: boolean }> =
+		{};
 	const conf = schema.configure();
 	const { required = [], optional = [] } = conf.json;
 
@@ -377,8 +389,18 @@ export function getSchemaDescriptions(schema: {
 			const fullKey = prefix ? `${prefix}.${field.key}` : field.key;
 
 			// Get description if available
-			if (field.value?.meta) {
-				descriptions[fullKey] = field.value.meta;
+			const meta = field.value?.meta;
+			if (meta) {
+				let description: string;
+				let secret = false;
+				if (typeof meta === "object" && meta !== null) {
+					const metaObj = meta as { description?: string; secret?: boolean };
+					description = metaObj.description ?? "";
+					secret = metaObj.secret ?? false;
+				} else {
+					description = meta ?? "";
+				}
+				descriptions[fullKey] = { description, secret };
 			}
 
 			const { required = [], optional = [] } = field.value || {};
@@ -409,7 +431,11 @@ export async function generateEnv<T extends ExportEnvSchema>(
 	baseDir: string,
 	testWriter?: Writer,
 	noEnvComments = false,
+	_projects?: string[],
 ) {
+	const isProjectsFiltered = _projects && _projects.length > 0;
+	const projects = new Set(_projects ?? []);
+
 	const parentDir = path.dirname(baseDir);
 
 	const files: Record<string, Writer> = {};
@@ -421,7 +447,22 @@ export async function generateEnv<T extends ExportEnvSchema>(
 		}
 	> = {};
 
-	for (const config of _config.paths) {
+	const filteredConfig = _config.paths.filter((config) => {
+		if (isProjectsFiltered && !projects.has(config.project ?? "")) {
+			return false;
+		}
+		return true;
+	});
+
+	// we need to check that all projects in the set exists
+	const missingProjects = Array.from(projects).filter(
+		(project) => !filteredConfig.some((config) => config.project === project),
+	);
+	if (missingProjects.length > 0) {
+		throw new Error(`Projects not found: ${missingProjects.join(", ")}`);
+	}
+
+	for (const config of filteredConfig) {
 		const file = trimStart(config.file, "/");
 
 		let fileExt = path.extname(file);
@@ -635,6 +676,7 @@ export async function generateEnvByName(
 	envName: string,
 	baseDir: string,
 	noEnvComments: boolean,
+	projects?: string[],
 ) {
 	const modName = `${envName}.env.ts`;
 	const modPath = path.join(baseDir, modName);
@@ -654,6 +696,7 @@ export async function generateEnvByName(
 		baseDir,
 		undefined,
 		noEnvComments,
+		projects,
 	);
 }
 
@@ -661,14 +704,75 @@ type CliOptions = {
 	dryRun: boolean;
 	cwd: string;
 	noEnvComments: boolean;
+	// rootDir?: string;
+	projects?: string[];
 };
 
-type CliCommand = {
-	name: string;
-	description: string;
-	options: CliOptions;
-	args: string[];
-};
+type CliCommand =
+	| {
+			name: "generate";
+			description: string;
+			options: CliOptions;
+			args: string[];
+	  }
+	| { name: "help"; description: string; options: CliOptions; args: string[] }
+	| { name: "list"; description: string; options: CliOptions; args: string[] };
+
+async function printProjects(baseDir: string) {
+	// list all files in the baseDir with pattern *.env.ts
+	const glob = new Glob("*.env.ts");
+	const projects = {} as Record<
+		string,
+		Record<string, { keys: Set<string>; files: Set<string> }>
+	>;
+	for await (const file of glob.scan(baseDir)) {
+		const envName = file.replace(".env.ts", "");
+		if (envName === "base") continue;
+		const modPath = path.join(baseDir, file);
+
+		// avoid warning from ark duplicate registry
+		const warn = console.warn;
+		console.warn = () => {};
+		const mod = await import(modPath);
+		console.warn = warn;
+
+		// biome-ignore lint/suspicious/noExplicitAny: <explanation>
+		const envConfig: Prettify<ExportEnv<any>> = mod.config;
+		if (!envConfig) {
+			throw new Error(`No config found for ${envName}`);
+		}
+
+		// @ts-ignore
+		for (const config of envConfig.paths) {
+			const projectName = config.project ?? "default";
+			const currentProject = projects[projectName] ?? {};
+			const currentEnv = currentProject[envName] ?? {
+				keys: new Set(),
+				files: new Set(),
+			};
+			for (const key of config.keys) {
+				currentEnv.keys.add(key);
+			}
+			currentEnv.files.add(config.file);
+			for (const file of config.files ?? []) {
+				currentEnv.files.add(file);
+			}
+			currentProject[envName] = currentEnv;
+			projects[projectName] = currentProject;
+		}
+	}
+
+	console.log("\nAvailable projects:");
+	console.log("------------------");
+	for (const [project, projectInfo] of Object.entries(projects)) {
+		console.log(`\n${project}:`);
+		for (const [envName, envInfo] of Object.entries(projectInfo)) {
+			console.log(`  ${envName}:`);
+			console.log(`  - Files: ${Array.from(envInfo.files).join(", ")}`);
+			console.log(`    Keys:  ${Array.from(envInfo.keys).join(", ")}`);
+		}
+	}
+}
 
 function printHelp() {
 	console.log(`
@@ -679,12 +783,14 @@ Usage:
 
 Commands:
   generate <env-name>    Generate environment configuration files
+  list                   List available projects
   help                   Show this help message
 
 Options:
   --dry-run             Show what would be generated without writing files
   --cwd <path>          Change the working directory (default: current directory)
   --no-env-comments     Generate .env files without comments or headers
+  --project <name>      Project name to filter environment files
 
 Examples:
   genenvs generate dev                    Generate dev environment config
@@ -698,6 +804,7 @@ function parseCliArgs(args: string[]): CliCommand {
 		dryRun: false,
 		cwd: process.cwd(),
 		noEnvComments: false,
+		projects: [],
 	};
 	const command = args[0];
 	const parsedArgs: string[] = [];
@@ -718,6 +825,21 @@ function parseCliArgs(args: string[]): CliCommand {
 			case "--no-env-comments":
 				options.noEnvComments = true;
 				break;
+			case "--project":
+				i++;
+				if (i >= args.length) {
+					throw new Error("--project requires project names");
+				}
+				// Support comma-separated values
+				options.projects = args[i].split(",");
+				break;
+			// case "--root-dir":
+			// 	i++;
+			// 	if (i >= args.length) {
+			// 		throw new Error("--root-dir requires a directory path");
+			// 	}
+			// 	options.rootDir = args[i];
+			// 	break;
 			case "--help":
 			case "-h":
 				return { name: "help", description: "Show help", options, args: [] };
@@ -738,6 +860,17 @@ function parseCliArgs(args: string[]): CliCommand {
 				description: "Generate environment configuration",
 				options,
 				args: parsedArgs,
+			};
+		case "list":
+			// require no args
+			if (parsedArgs.length !== 0) {
+				throw new Error("list command requires no arguments");
+			}
+			return {
+				name: "list",
+				description: "List available projects",
+				options,
+				args: [],
 			};
 		case "help":
 			return { name: "help", description: "Show help", options, args: [] };
@@ -797,7 +930,11 @@ async function runCli() {
 					command.args[0],
 					process.cwd(),
 					command.options.noEnvComments,
+					command.options.projects,
 				);
+				break;
+			case "list":
+				printProjects(process.cwd());
 				break;
 		}
 	} catch (error) {

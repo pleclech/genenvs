@@ -1,3 +1,7 @@
+type YamlMeta = {
+	description: string;
+};
+
 /**
  * Converts a scalar value to a YAML string
  * @param value - The value to convert
@@ -30,7 +34,7 @@ function convertYamlArray(
 	array: unknown[],
 	currentIndent: string,
 	indent: string,
-	descriptions?: Record<string, string>,
+	descriptions?: Record<string, YamlMeta>,
 	parentPath = "",
 ): string[] {
 	const lines: string[] = [];
@@ -54,7 +58,7 @@ function convertYamlObject(
 	obj: object,
 	currentIndent: string,
 	indent: string,
-	descriptions?: Record<string, string>,
+	descriptions?: Record<string, YamlMeta>,
 	parentPath = "",
 ): string[] {
 	const lines: string[] = [];
@@ -62,7 +66,7 @@ function convertYamlObject(
 	const entries = Object.entries(obj);
 	for (const [key, value] of entries) {
 		const fullPath = parentPath ? `${parentPath}.${key}` : key;
-		const description = descriptions?.[fullPath];
+		const { description } = descriptions?.[fullPath] ?? {};
 		if (description) {
 			lines.push(`${currentIndent}# ${description}`);
 		}
@@ -90,7 +94,7 @@ function convertYamlValue(
 	value: unknown,
 	currentIndent: string,
 	indent: string,
-	descriptions?: Record<string, string>,
+	descriptions?: Record<string, YamlMeta>,
 	parentPath = "",
 ): string[] {
 	const scalar = yamlScalarToString(value);
@@ -131,7 +135,7 @@ function convertYamlValue(
 export function serializeYamlObject(
 	obj: unknown,
 	currentIndent = "",
-	descriptions?: Record<string, string>,
+	descriptions?: Record<string, YamlMeta>,
 ): string {
 	const lines = convertYamlValue(obj, currentIndent, "  ", descriptions);
 	return lines.join("\n");

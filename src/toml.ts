@@ -9,6 +9,10 @@ export type TomlValue =
 export type TomlArray = TomlValue[];
 export type TomlObject = { [key: string]: TomlValue };
 
+type TomlMeta = {
+	description: string;
+};
+
 function serializeTomlValue(value: unknown): string {
 	if (value === null || value === undefined) return "null";
 	if (typeof value === "string") return `"${value}"`;
@@ -34,7 +38,7 @@ function serializeTomlInlineObject(obj: TomlObject): string {
 
 function buildTomlStructure(
 	obj: Record<string, unknown>,
-	descriptions?: Record<string, string>,
+	descriptions?: Record<string, TomlMeta>,
 ): Map<string, string[]> {
 	const sections = new Map<string, string[]>();
 
@@ -60,7 +64,7 @@ function buildTomlStructure(
 			} else {
 				// Add value to current section
 				const section = sections.get(path) || [];
-				const description = descriptions?.[newPath];
+				const { description } = descriptions?.[newPath] ?? {};
 				const comment = description ? `# ${description}\n` : "";
 				section.push(`${comment}${key} = ${serializeTomlValue(val)}`);
 				sections.set(path, section);
@@ -79,7 +83,7 @@ function buildTomlStructure(
  */
 export function serializeTomlObject(
 	obj: Record<string, unknown>,
-	descriptions?: Record<string, string>,
+	descriptions?: Record<string, TomlMeta>,
 ): string {
 	const sections = buildTomlStructure(obj, descriptions);
 	const output: string[] = [];
