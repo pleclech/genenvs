@@ -153,7 +153,7 @@ const config = makeConfig(env, {
     // Output file name
     file: "config.yaml",
     
-    // Directories to generate in
+    // Directories to generate in (relative to the env file location)
     dirs: ["./config", "./app/config"],
     
     // What to export (using dot notation)
@@ -163,6 +163,50 @@ const config = makeConfig(env, {
     header: "# Generated configuration - DO NOT EDIT",
 });
 ```
+
+### Directory Structure
+
+By default, the CLI preserves your configuration's directory structure. All paths in `dirs` are relative to where your `.env.ts` files are located:
+
+```
+./
+├── dev.env.ts           # Source configuration (defines dirs: ["./config"])
+└── config/             # Generated files with structure preserved
+    ├── api/
+    │   ├── .env
+    │   └── config.yaml
+    └── web/
+        ├── settings.env
+        └── app.config.js
+```
+
+Using `--rebase` will output files to a different directory while preserving structure:
+
+```
+./
+├── dev.env.ts          # Source configuration (defines dirs: ["./config"])
+└── output/            # Rebased output directory (overrides the base path)
+    ├── api/
+    │   ├── .env
+    │   └── config.yaml
+    └── web/
+        ├── settings.env
+        └── app.config.js
+```
+
+Using `--rebase` with `--flat` will output all files directly in the target directory:
+
+```
+./
+├── dev.env.ts          # Source configuration (directory structure ignored)
+└── output/            # Rebased output directory
+    ├── .env           # All files in root
+    ├── config.yaml
+    ├── settings.env
+    └── app.config.js
+```
+
+> **Note**: The `dirs` paths in your environment configuration files are always relative to where those files are located. Using `--rebase` changes the base output directory, but preserves the relative structure unless `--flat` is used.
 
 ## CLI Usage
 
@@ -176,8 +220,63 @@ bun genenvs help
 bun genenvs generate <env-name>
 
 # Options
-bun genenvs generate dev --dry-run  # Preview changes
-bun genenvs generate prod --cwd ./  # Change working directory
+bun genenvs generate dev --dry-run            # Preview changes
+bun genenvs generate prod --cwd ./            # Change working directory
+bun genenvs generate dev --rebase ./output    # Generate files in output directory
+bun genenvs generate dev --rebase ./out --flat # Generate all files in root of output directory
+bun genenvs generate dev --project api,web    # Generate only specific projects
+bun genenvs generate dev --no-env-comments    # Generate without comments in .env files
+```
+
+### CLI Options
+
+- `--dry-run`: Show what would be generated without writing files
+- `--cwd <path>`: Change the working directory (default: current directory)
+- `--rebase <path>`: Output directory for generated files (default: same as input)
+- `--flat`: Generate all files in the root of the output directory (requires --rebase)
+- `--project <name>`: Project name(s) to filter environment files (comma-separated for multiple)
+- `--no-env-comments`: Generate .env files without comments or headers
+
+### Directory Structure
+
+By default, the CLI preserves your configuration's directory structure:
+
+```
+./
+├── dev.env.ts           # Source configuration
+└── config/             # Generated files with structure preserved
+    ├── api/
+    │   ├── .env
+    │   └── config.yaml
+    └── web/
+        ├── settings.env
+        └── app.config.js
+```
+
+Using `--rebase` will output files to a different directory while preserving structure:
+
+```
+./
+├── dev.env.ts          # Source configuration
+└── output/            # Rebased output directory
+    ├── api/
+    │   ├── .env
+    │   └── config.yaml
+    └── web/
+        ├── settings.env
+        └── app.config.js
+```
+
+Using `--rebase` with `--flat` will output all files directly in the target directory:
+
+```
+./
+├── dev.env.ts          # Source configuration
+└── output/            # Rebased output directory
+    ├── .env           # All files in root
+    ├── config.yaml
+    ├── settings.env
+    └── app.config.js
 ```
 
 ## Best Practices
@@ -201,6 +300,8 @@ bun genenvs generate prod --cwd ./  # Change working directory
    - Group related settings in schemas
    - Use meaningful file names
    - Keep one environment per file
+   - Use `--rebase` to keep generated files separate from source
+   - Use `--flat` with `--rebase` when you need all files in a single directory
 
 5. **Type Safety**
    - Define strict types for all values
@@ -236,4 +337,14 @@ bun genenvs generate prod --cwd ./  # Change working directory
 
 ## License
 
-MIT 
+MIT with Non-Commercial Restriction
+
+This project is licensed under a modified MIT license that includes a non-commercial use restriction. You may use this software for personal and non-commercial purposes, but you need explicit written permission to use it in a paid product or service.
+
+See [LICENSE](./LICENSE) file for the complete terms.
+
+## Contact & Commercial Licensing
+
+- For bug reports and feature requests, please open an issue on GitHub
+- For commercial licensing inquiries, please open an issue with the "commercial license" label
+- For security-related matters, please use GitHub's security advisory feature
