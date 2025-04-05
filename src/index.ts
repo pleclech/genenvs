@@ -422,9 +422,13 @@ export function getSchemaDescriptions(schema: {
  * @param modFIlename - Module filename
  * @param baseDir - Base directory for file generation
  * @param testWriter - Optional writer for testing (used instead of Bun.stdout in dry run)
+ * @param noEnvComments - Whether to include comments in env files
+ * @param _projects - Optional list of projects to filter
+ * @param flat - Whether to flatten the output directory structure
  */
 export async function generateEnv<T extends ExportEnvSchema>(
 	dryRun: boolean,
+	envName: string,
 	_config: Prettify<ExportEnv<T>>,
 	fileIndent: string,
 	modFIlename: string,
@@ -432,6 +436,7 @@ export async function generateEnv<T extends ExportEnvSchema>(
 	testWriter?: Writer,
 	noEnvComments = false,
 	_projects?: string[],
+	flat = false,
 ) {
 	const isProjectsFiltered = _projects && _projects.length > 0;
 	const projects = new Set(_projects ?? []);
@@ -503,9 +508,8 @@ export async function generateEnv<T extends ExportEnvSchema>(
 
 		for (let dir of config.dirs) {
 			dir = `${trimEnd(dir, "/")}/`;
-			const filename = `${dir}${file}`;
-
-			const absPath = path.resolve(filename);
+			const filename = flat ? path.basename(file) : `${dir}${file}`;
+			const absPath = path.resolve(baseDir, filename);
 
 			let writer = files[absPath];
 			let fileContext = filesContext[absPath];
@@ -532,7 +536,7 @@ export async function generateEnv<T extends ExportEnvSchema>(
 					writer = bunFile.writer();
 				}
 
-				console.log(`creating env file: ${absPath}`);
+				console.log(`generating env file: ${envName} → ${absPath}`);
 
 				files[absPath] = writer;
 
@@ -670,6 +674,9 @@ export async function generateEnv<T extends ExportEnvSchema>(
  * @param dryRun - If true, only simulates file generation
  * @param envName - Name of the environment configuration
  * @param baseDir - Base directory for file generation
+ * @param noEnvComments - Whether to include comments in env files
+ * @param projects - Optional list of projects to filter
+ * @param flat - Whether to flatten the output directory structure
  */
 export async function generateEnvByName(
 	dryRun: boolean,
@@ -677,9 +684,10 @@ export async function generateEnvByName(
 	baseDir: string,
 	noEnvComments: boolean,
 	projects?: string[],
+	flat = false,
 ) {
 	const modName = `${envName}.env.ts`;
-	const modPath = path.join(baseDir, modName);
+	const modPath = path.join(process.cwd(), modName);
 	const mod = await import(modPath);
 	const envConfig = mod.config;
 	if (!envConfig) {
@@ -690,6 +698,7 @@ export async function generateEnvByName(
 
 	return await generateEnv(
 		dryRun,
+		envName,
 		mod.config,
 		"  ",
 		absModFile,
@@ -697,6 +706,7 @@ export async function generateEnvByName(
 		undefined,
 		noEnvComments,
 		projects,
+		flat,
 	);
 }
 
@@ -704,8 +714,9 @@ type CliOptions = {
 	dryRun: boolean;
 	cwd: string;
 	noEnvComments: boolean;
-	// rootDir?: string;
 	projects?: string[];
+	rebase?: string;
+	flat: boolean;
 };
 
 type CliCommand =
@@ -791,11 +802,15 @@ Options:
   --cwd <path>          Change the working directory (default: current directory)
   --no-env-comments     Generate .env files without comments or headers
   --project <name>      Project name to filter environment files
+  --rebase <path>       Output directory for generated files (default: same as input)
+  --flat                Generate all files in the root of the output directory (requires --rebase)
 
 Examples:
   genenvs generate dev                    Generate dev environment config
   genenvs generate prod --dry-run         Preview prod environment config
-  genenvs generate dev --cwd ./project    Generate in specific directory
+  genenvs generate dev --cwd ./project    Generate from specific directory
+  genenvs generate dev --rebase ./output  Generate files in output directory
+  genenvs generate dev --rebase ./out --flat  Generate all files in ./out directory
 `);
 }
 
@@ -805,6 +820,7 @@ function parseCliArgs(args: string[]): CliCommand {
 		cwd: process.cwd(),
 		noEnvComments: false,
 		projects: [],
+		flat: false,
 	};
 	const command = args[0];
 	const parsedArgs: string[] = [];
@@ -833,19 +849,27 @@ function parseCliArgs(args: string[]): CliCommand {
 				// Support comma-separated values
 				options.projects = args[i].split(",");
 				break;
-			// case "--root-dir":
-			// 	i++;
-			// 	if (i >= args.length) {
-			// 		throw new Error("--root-dir requires a directory path");
-			// 	}
-			// 	options.rootDir = args[i];
-			// 	break;
+			case "--rebase":
+				i++;
+				if (i >= args.length) {
+					throw new Error("--rebase requires a directory path");
+				}
+				options.rebase = args[i];
+				break;
+			case "--flat":
+				options.flat = true;
+				break;
 			case "--help":
 			case "-h":
 				return { name: "help", description: "Show help", options, args: [] };
 			default:
 				parsedArgs.push(arg);
 		}
+	}
+
+	// Validate that --flat is only used with --rebase
+	if (options.flat && !options.rebase) {
+		throw new Error("--flat can only be used with --rebase");
 	}
 
 	switch (command) {
@@ -920,18 +944,47 @@ async function runCli() {
 			console.log(`Changed working directory to: ${targetDir}`);
 		}
 
+		// Validate rebase directory if specified
+		if (command.options.rebase) {
+			// get absolute path
+			const rebaseDir = path.resolve(command.options.rebase);
+
+			// check if it exists and is a directory
+			try {
+				const stat = await Bun.file(rebaseDir).stat();
+				if (stat.isFile()) {
+					throw new Error(`Path is not a directory: ${command.options.rebase}`);
+				}
+				if (!stat.isDirectory()) {
+					await mkdir(rebaseDir, { recursive: true });
+				}
+			} catch (error) {
+				await mkdir(rebaseDir, { recursive: true });
+			}
+
+			const envDir = command.options.flat
+				? rebaseDir
+				: path.join(rebaseDir, ".envs");
+			command.options.rebase = envDir;
+			console.log(`Output directory set to: ${envDir}`);
+		}
+
 		switch (command.name) {
 			case "help":
 				printHelp();
 				break;
 			case "generate":
-				await generateEnvByName(
-					command.options.dryRun,
-					command.args[0],
-					process.cwd(),
-					command.options.noEnvComments,
-					command.options.projects,
-				);
+				{
+					const baseDir = command.options.rebase ?? process.cwd();
+					await generateEnvByName(
+						command.options.dryRun,
+						command.args[0],
+						baseDir,
+						command.options.noEnvComments,
+						command.options.projects,
+						command.options.flat,
+					);
+				}
 				break;
 			case "list":
 				printProjects(process.cwd());
