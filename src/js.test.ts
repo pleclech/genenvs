@@ -60,8 +60,9 @@ describe("JavaScript Serialization", () => {
 
 		await generateEnv(
 			true,
+			"basic-types",
 			config,
-			"",
+			"  ",
 			join(tempDir, "basic-types.js"),
 			tempDir,
 			writer,
@@ -119,6 +120,7 @@ describe("JavaScript Serialization", () => {
 
 		await generateEnv(
 			true,
+			"config",
 			config,
 			"  ",
 			join(tempDir, "config.js"),

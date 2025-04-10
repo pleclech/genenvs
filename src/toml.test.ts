@@ -69,6 +69,7 @@ describe("TOML Serialization", () => {
 
 		await generateEnv(
 			true,
+			"basic-types",
 			config,
 			"",
 			join(tempDir, "basic-types.toml"),
@@ -112,6 +113,7 @@ describe("TOML Serialization", () => {
 
 		await generateEnv(
 			true,
+			"arrays",
 			config,
 			"",
 			join(tempDir, "arrays.toml"),
@@ -163,6 +165,7 @@ describe("TOML Serialization", () => {
 
 		await generateEnv(
 			true,
+			"nested",
 			config,
 			"",
 			join(tempDir, "nested.toml"),
@@ -205,6 +208,7 @@ describe("TOML Serialization", () => {
 
 		await generateEnv(
 			true,
+			"array-objects",
 			config,
 			"",
 			join(tempDir, "array-objects.toml"),
@@ -264,6 +268,7 @@ describe("TOML Serialization", () => {
 
 		await generateEnv(
 			true,
+			"mixed",
 			config,
 			"",
 			join(tempDir, "mixed.toml"),

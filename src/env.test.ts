@@ -60,6 +60,7 @@ describe("ENV Serialization", () => {
 
 		await generateEnv(
 			true,
+			"basic-types",
 			config,
 			"",
 			join(tempDir, "basic-types.env"),
@@ -103,6 +104,7 @@ describe("ENV Serialization", () => {
 
 		await generateEnv(
 			true,
+			"arrays",
 			config,
 			"",
 			join(tempDir, "arrays.env"),
@@ -154,6 +156,7 @@ describe("ENV Serialization", () => {
 
 		await generateEnv(
 			true,
+			"nested",
 			config,
 			"",
 			join(tempDir, "nested.env"),
@@ -216,6 +219,7 @@ describe("ENV Serialization", () => {
 
 		await generateEnv(
 			true,
+			"mixed",
 			config,
 			"",
 			join(tempDir, "mixed.env"),
@@ -266,6 +270,7 @@ describe("ENV Serialization", () => {
 
 		await generateEnv(
 			true,
+			"prefixed",
 			config,
 			"",
 			join(tempDir, "prefixed.env"),

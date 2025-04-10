@@ -52,6 +52,7 @@ describe("YAML Serialization", () => {
 
 		await generateEnv(
 			true,
+			"compact-arrays",
 			config,
 			"",
 			join(tempDir, "compact-arrays.yaml"),
@@ -99,6 +100,7 @@ mixed:
 
 		await generateEnv(
 			true,
+			"block-arrays",
 			config,
 			"",
 			join(tempDir, "block-arrays.yaml"),
@@ -150,6 +152,7 @@ objectItems:
 
 		await generateEnv(
 			true,
+			"compact-objects",
 			config,
 			"",
 			join(tempDir, "compact-objects.yaml"),
@@ -214,6 +217,7 @@ metadata:
 
 		await generateEnv(
 			true,
+			"block-objects",
 			config,
 			"",
 			join(tempDir, "block-objects.yaml"),
@@ -277,6 +281,7 @@ metadata:
 
 		await generateEnv(
 			true,
+			"mixed-format",
 			config,
 			"",
 			join(tempDir, "mixed-format.yaml"),
@@ -346,6 +351,7 @@ complex:
 
 		await generateEnv(
 			true,
+			"array-items",
 			config,
 			"",
 			join(tempDir, "array-items.yaml"),
