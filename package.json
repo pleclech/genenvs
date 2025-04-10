@@ -1,6 +1,6 @@
 {
 	"name": "@atoc/genenvs",
-	"version": "1.0.8",
+	"version": "1.0.9",
 	"license": "MIT",
 	"author": {
 		"name": "pleclech"
@@ -16,11 +16,11 @@
 		"ci:publish": "bun run ci:build && npm publish"
 	},
 	"dependencies": {
-		"arktype": "^2.1.17"
+		"arktype": "^2.1.19"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^1.9.4",
-		"@types/bun": "^1.2.8",
+		"@types/bun": "^1.2.9",
 		"biome": "^0.3.3"
 	},
 	"main": "./dist/index.js",
