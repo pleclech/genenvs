@@ -11,9 +11,9 @@
 		"lint:fix": "biome lint --apply .",
 		"format": "biome format .",
 		"format:fix": "biome format --write .",
-		"ci:build": "bun --verbose install && bun run build",
+		"ci:build": "bun install && bun run build",
 		"build": "bun build src/index.ts --target=bun --outdir=./dist/ && tsc",
-		"ci:publish": "bun --verbose run ci:build && npm publish"
+		"ci:publish": "bun run ci:build && npm publish"
 	},
 	"dependencies": {
 		"arktype": "^2.1.19"
