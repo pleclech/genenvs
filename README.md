@@ -335,16 +335,9 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
 - Keep configuration files close to the project root
 - Leverage Bun's caching mechanisms
 
-## License
-
-MIT with Non-Commercial Restriction
-
-This project is licensed under a modified MIT license that includes a non-commercial use restriction. You may use this software for personal and non-commercial purposes, but you need explicit written permission to use it in a paid product or service.
+## License 
 
 See [LICENSE](./LICENSE) file for the complete terms.
 
-## Contact & Commercial Licensing
-
-- For bug reports and feature requests, please open an issue on GitHub
-- For commercial licensing inquiries, please open an issue with the "commercial license" label
-- For security-related matters, please use GitHub's security advisory feature
+## Contact
+twitter: @pleclech
