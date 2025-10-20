@@ -1039,9 +1039,9 @@ export const prodEnv = makeEnv(AppSchema, baseEnv, {
   env: "production",
   debug: false,           // Never debug in production
   database: {
-    host: envVar("DB_HOST", "prod-db.example.com"),  // External DB host
+    host: envVar("DB_HOST", "prod-db.example.com")(),  // External DB host
     port: 5432,            // Standard production port
-    name: envVar("DB_NAME", "myapp_prod")           // Production database
+    name: envVar("DB_NAME", "myapp_prod")(),           // Production database
   }
 });
 
