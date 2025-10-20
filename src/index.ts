@@ -5,6 +5,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { ArkErrors } from "arktype";
 import { Glob } from "bun";
+import _ from "lodash";
 import { serializeEnvObject } from "./env";
 import { serializeJsObject, serializeJsValue } from "./js";
 import { serializeTomlObject } from "./toml";
@@ -216,7 +217,12 @@ export function makeEnv<T extends Record<string, unknown>>(
 ): Prettify<Readonly<T & ExportEnvSchema>> {
   // @ts-expect-error
   delete a.$schema;
-  const tmp = structuredClone(a);
+  let tmp: typeof a;
+  try {
+    tmp = structuredClone(a);
+  } catch (_error) {
+    tmp = _.cloneDeep(a);
+  }
   for (const b of rest) {
     Object.assign(tmp, b);
   }
