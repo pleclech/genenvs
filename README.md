@@ -2,6 +2,29 @@
 
 A type-safe environment configuration generator built specifically for [Bun.js](https://bun.sh), helping you manage and generate environment configurations across different formats (`.env`, `.ts/.js`, `.yaml`, `.toml`).
 
+## Table of Contents
+
+- [Requirements](#requirements)
+- [Features](#features)
+- [Why Bun?](#why-bun)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [Configuration Format](#configuration-format)
+  - [Schema Definition](#schema-definition)
+  - [Environment Configuration](#environment-configuration)
+  - [Export Configuration](#export-configuration)
+  - [Directory Structure](#directory-structure)
+- [API Reference](#api-reference)
+- [CLI Usage](#cli-usage)
+  - [CLI Options](#cli-options)
+  - [CLI Directory Handling](#cli-directory-handling)
+- [Best Practices](#best-practices)
+- [Troubleshooting](#troubleshooting)
+  - [Common Issues](#common-issues)
+  - [Performance Tips](#performance-tips)
+- [License](#license)
+- [Contact](#contact)
+
 ## Requirements
 
 - [Bun.js](https://bun.sh) >= 1.0.0 (This package uses Bun-specific features)
@@ -33,6 +56,18 @@ This package leverages Bun's unique features for better performance and develope
 - Benefits from Bun's fast startup times for CLI operations
 
 ## Installation
+
+First, add the registry configuration to your `package.json`:
+
+```json
+{
+  "config": {
+    "@atoc:registry": "https://git-lab.atouchofcode.com/api/v4/packages/npm/"
+  }
+}
+```
+
+Then install using bun:
 
 ```bash
 # Using bun (recommended)
@@ -208,6 +243,22 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
 
 > **Note**: The `dirs` paths in your environment configuration files are always relative to where those files are located. Using `--rebase` changes the base output directory, but preserves the relative structure unless `--flat` is used.
 
+## API Reference
+
+### Core Functions
+
+- `makeEnv(schema, baseEnv?, overrides?)`: Creates an environment configuration object with type-safe validation
+- `makeConfig(env, options)`: Defines how and where to export configuration files
+- `type(definition)`: Defines schema types using arktype syntax (imported from `arktype`)
+- `envVar(name, default?)`: References environment variables with optional defaults
+
+### Export Options
+
+- `file`: Output filename (e.g., "config.yaml")
+- `dirs`: Array of directories to generate files in
+- `keys`: Array of dot-notation keys to export (e.g., [".database"])
+- `header`: Optional header comment for generated files
+
 ## CLI Usage
 
 The CLI is implemented as a Bun script, ensuring fast execution:
@@ -237,7 +288,7 @@ bun genenvs generate dev --no-env-comments    # Generate without comments in .en
 - `--project <name>`: Project name(s) to filter environment files (comma-separated for multiple)
 - `--no-env-comments`: Generate .env files without comments or headers
 
-### Directory Structure
+### CLI Directory Handling
 
 By default, the CLI preserves your configuration's directory structure:
 
