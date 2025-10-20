@@ -1155,7 +1155,7 @@ async function runCli() {
         }
         break;
       case "list":
-        printProjects(command.options.cwd);
+        printProjects(process.cwd());
         break;
       case "init":
         await runInit(command.options.cwd);
