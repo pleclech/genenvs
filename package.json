@@ -1,6 +1,6 @@
 {
   "name": "@atoc/genenvs",
-  "version": "1.0.17",
+  "version": "1.0.18",
   "license": "MIT",
   "author": {
     "name": "pleclech"
@@ -29,6 +29,11 @@
   "peerDependencies": {
     "typescript": "^5.9.3"
   },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
   "bin": {
     "genenvs": "./dist/index.js"
   },
