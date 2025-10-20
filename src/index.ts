@@ -725,7 +725,8 @@ type CliCommand =
       args: string[];
     }
   | { name: "help"; description: string; options: CliOptions; args: string[] }
-  | { name: "list"; description: string; options: CliOptions; args: string[] };
+  | { name: "list"; description: string; options: CliOptions; args: string[] }
+  | { name: "init"; description: string; options: CliOptions; args: string[] };
 
 async function printProjects(baseDir: string) {
   // list all files in the baseDir with pattern *.env.ts
@@ -792,6 +793,7 @@ Usage:
 
 Commands:
   generate <env-name>    Generate environment configuration files
+  init                   Initialize example environment files
   list                   List available projects
   help                   Show this help message
 
@@ -804,11 +806,12 @@ Options:
   --flat                Generate all files in the root of the output directory (requires --rebase)
 
 Examples:
-  genenvs generate dev                    Generate dev environment config
-  genenvs generate prod --dry-run         Preview prod environment config
-  genenvs generate dev --cwd ./project    Generate from specific directory
-  genenvs generate dev --rebase ./output  Generate files in output directory
-  genenvs generate dev --rebase ./out --flat  Generate all files in ./out directory
+  genenvs init                          Initialize example environment files
+  genenvs generate local                Generate local environment config
+  genenvs generate prod --dry-run       Preview prod environment config
+  genenvs generate local --cwd ./project Generate from specific directory
+  genenvs generate local --rebase ./output  Generate files in output directory
+  genenvs generate local --rebase ./out --flat  Generate all files in ./out directory
 `);
 }
 
@@ -894,6 +897,17 @@ function parseCliArgs(args: string[]): CliCommand {
         options,
         args: [],
       };
+    case "init":
+      // require no args
+      if (parsedArgs.length !== 0) {
+        throw new Error("init command requires no arguments");
+      }
+      return {
+        name: "init",
+        description: "Initialize example environment files",
+        options,
+        args: [],
+      };
     case "help":
       return { name: "help", description: "Show help", options, args: [] };
     default:
@@ -901,6 +915,162 @@ function parseCliArgs(args: string[]): CliCommand {
         `Unknown command: ${command}\nUse 'genenvs help' to see available commands`,
       );
   }
+}
+
+/**
+ * Initializes example environment files in the specified directory
+ * @param cwd - Working directory where to create the env-examples folder
+ * @throws Error if initialization fails or files already exist
+ */
+async function runInit(cwd: string) {
+  const examplesDir = path.join(cwd, "env-examples");
+
+  // Check if env-examples directory already exists
+  try {
+    const stat = await Bun.file(examplesDir).stat();
+    if (stat.isDirectory()) {
+      // Check if any .env.ts files exist in the directory
+      const glob = new Glob("*.env.ts");
+      let hasExistingFiles = false;
+      for await (const _file of glob.scan(examplesDir)) {
+        hasExistingFiles = true;
+        break;
+      }
+
+      if (hasExistingFiles) {
+        console.error(
+          `❌ Cannot initialize: Found existing environment files in ${examplesDir}`,
+        );
+        console.error(`💡 Suggestions:`);
+        console.error(`  • Use --cwd to initialize in a different directory`);
+        console.error(
+          `  • Remove or rename the existing env-examples directory`,
+        );
+        console.error(`  • Use 'genenvs list' to see current configurations`);
+        process.exit(1);
+      }
+    }
+  } catch {
+    // Directory doesn't exist, which is what we want
+  }
+
+  // Create env-examples directory
+  await mkdir(examplesDir, { recursive: true });
+  console.log(`📁 Created directory: ${examplesDir}`);
+
+  // Template files with comprehensive comments
+  const baseEnvTemplate = `
+// Welcome to genenvs! This file defines your base environment configuration.
+// It establishes the schema for all your environment variables and provides
+// default values. Other environment files (local.env.ts, prod.env.ts) will
+// override these values as needed.
+
+import { envVar, makeConfig, makeEnv, type } from "@atoc/genenvs";
+
+// Define your database configuration schema
+// Use arktype's type() function for runtime validation and TypeScript types
+const DatabaseSchema = type({
+  // Environment variables with defaults - envVar() reads from process.env
+  host: type("string").default(envVar("DB_HOST", "localhost")),
+  port: type("number.integer").default(envVar("DB_PORT", 5432)),
+  name: type("string").default(envVar("DB_NAME", "myapp")),
+});
+
+// Define your complete application schema
+// This validates all configuration at runtime
+export const AppSchema = type({
+  env: "string",           // Current environment name
+  debug: "boolean",        // Debug mode flag
+  port: type("number.integer").default(3000),  // Server port
+  database: DatabaseSchema, // Nested database configuration
+});
+
+// Create the base environment with default values
+// This serves as the foundation for all other environments
+export const baseEnv = makeEnv(AppSchema, {
+  env: "base",
+  debug: false,  // Production defaults
+  database: {},  // Use all defaults from schema
+});
+
+// Configure how and where to export environment files
+// This defines the output format, location, and which config to export
+export const config = makeConfig(baseEnv, {
+  file: ".env",           // Output filename
+  dirs: ["./env-examples"],  // Generate in dedicated examples directory
+  keys: [".database", ".app"],  // Which parts of config to export (dot notation)
+  header: "Generated by genenvs - edit the .env.ts files, not this .env file!"
+});
+`;
+
+  const localEnvTemplate = `// Local development environment configuration
+// This file shows how to override base settings for local development.
+// Only specify what's different from the base configuration.
+
+import { makeEnv } from "@atoc/genenvs";
+import { baseEnv, AppSchema, config } from "./base.env";
+
+// Create local environment by extending base with overrides
+// Only the overridden values need to be specified
+export const localEnv = makeEnv(AppSchema, baseEnv, {
+  env: "local",           // Environment identifier
+  debug: true,            // Enable debug mode for development
+  database: { 
+    port: 5433            // Use different port for local DB
+  }
+  // Note: host and name inherit from base.env.ts defaults
+});
+
+// Update the config to use local environment
+// This makes 'genenvs generate local' work with these settings
+config.setEnv(localEnv);
+export { config };
+`;
+
+  const prodEnvTemplate = `// Production environment configuration
+// This demonstrates production-ready overrides with secure defaults.
+// Never commit sensitive values - use environment variables instead.
+
+import { envVar, makeEnv } from "@atoc/genenvs";
+import { baseEnv, AppSchema, config } from "./base.env";
+
+// Production environment with secure, production-ready settings
+export const prodEnv = makeEnv(AppSchema, baseEnv, {
+  env: "production",
+  debug: false,           // Never debug in production
+  database: {
+    host: envVar("DB_HOST", "prod-db.example.com"),  // External DB host
+    port: 5432,            // Standard production port
+    name: envVar("DB_NAME", "myapp_prod")           // Production database
+  }
+});
+
+// Apply production config
+config.setEnv(prodEnv);
+export { config };
+`;
+
+  // Write template files
+  const files = [
+    { name: "base.env.ts", content: baseEnvTemplate },
+    { name: "local.env.ts", content: localEnvTemplate },
+    { name: "prod.env.ts", content: prodEnvTemplate },
+  ];
+
+  for (const file of files) {
+    const filePath = path.join(examplesDir, file.name);
+    await Bun.write(filePath, file.content);
+    console.log(`📄 Created: ${filePath}`);
+  }
+
+  console.log(`\n✅ Successfully initialized genenvs examples!`);
+  console.log(`\n🚀 Next steps:`);
+  console.log(`   cd ${examplesDir}`);
+  console.log(`   genenvs generate local    # Test local configuration`);
+  console.log(`   genenvs generate prod     # Test production configuration`);
+  console.log(
+    `\n💡 Customize the *.env.ts files, rename the ${examplesDir}  to match your application needs.`,
+  );
 }
 
 /**
@@ -985,7 +1155,10 @@ async function runCli() {
         }
         break;
       case "list":
-        printProjects(process.cwd());
+        printProjects(command.options.cwd);
+        break;
+      case "init":
+        await runInit(command.options.cwd);
         break;
     }
   } catch (error) {
