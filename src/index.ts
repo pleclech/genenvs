@@ -81,7 +81,7 @@ type ExportConfig<T extends string> = {
   prefix?: string;
 };
 
-type ExportEnvSchema = Record<string, unknown> & {
+export type ExportEnvSchema = Record<string, unknown> & {
   $schema: {
     configure: () => { json: { required?: Field[]; optional?: Field[] } };
   };
@@ -91,7 +91,7 @@ type ExportEnvSchema = Record<string, unknown> & {
  * Environment configuration object with methods to manage and export env vars
  * @template T - Type of the environment object
  */
-type ExportEnv<T extends ExportEnvSchema> = {
+export type ExportEnv<T extends ExportEnvSchema> = {
   /** The environment object containing all variables */
   env: T;
   /** List of export configurations */
