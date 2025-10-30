@@ -223,8 +223,13 @@ export function makeEnv<T extends Record<string, unknown>>(
   } catch (_error) {
     tmp = _.cloneDeep(a);
   }
+
   for (const b of rest) {
-    Object.assign(tmp, b);
+    _.mergeWith(tmp, b, (_a, b) => {
+      if (_.isArray(b)) {
+        return b;
+      }
+    });
   }
 
   const res = schema(tmp);
