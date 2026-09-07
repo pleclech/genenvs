@@ -28,7 +28,6 @@ A type-safe environment configuration generator built specifically for [Bun.js](
 ## Requirements
 
 - [Bun.js](https://bun.sh) >= 1.0.0 (This package uses Bun-specific features)
-- TypeScript >= 5.0.0 (for type safety features)
 
 ## Features
 
@@ -57,21 +56,17 @@ This package leverages Bun's unique features for better performance and develope
 
 ## Installation
 
-First, add the registry configuration to your `package.json`:
+First, add the registry configuration to your `.npmrc`:
 
-```json
-{
-  "config": {
-    "@atoc:registry": "https://git-lab.atouchofcode.com/api/v4/packages/npm/"
-  }
-}
+```ini
+@atoc:registry=https://git-lab.atouchofcode.com/api/v4/projects/148/packages/npm/
 ```
 
 Then install using bun:
 
 ```bash
 # Using bun (recommended)
-bun add genenvs
+bun add @atoc/genenvs
 
 # Note: This package is designed for Bun.js and may not work with Node.js
 ```
@@ -82,7 +77,7 @@ bun add genenvs
 
 ```typescript
 // base.env.ts
-import { makeConfig, makeEnv, type, envVar } from "genenvs";
+import { envVar, makeConfig, makeEnv, type } from "@atoc/genenvs";
 
 // Define your database schema
 const DatabaseSchema = type({
@@ -115,7 +110,7 @@ export const config = makeConfig(baseEnv, {
 
 ```typescript
 // local.env.ts
-import { makeEnv } from "genenvs";
+import { makeEnv } from "@atoc/genenvs";
 import { baseEnv, EnvSchema, config as baseConfig } from "./base.env";
 
 // Override only what's different
@@ -195,7 +190,7 @@ const config = makeConfig(env, {
     keys: [".database", ".app.settings"],
     
     // Optional header for the generated file
-    header: "# Generated configuration - DO NOT EDIT",
+    header: "Generated configuration - DO NOT EDIT",
 });
 ```
 
@@ -220,13 +215,14 @@ Using `--rebase` will output files to a different directory while preserving str
 ```
 ./
 ├── dev.env.ts          # Source configuration (defines dirs: ["./config"])
-└── output/            # Rebased output directory (overrides the base path)
-    ├── api/
-    │   ├── .env
-    │   └── config.yaml
-    └── web/
-        ├── settings.env
-        └── app.config.js
+└── output/            # Rebased output directory
+    └── .envs/
+        ├── api/
+        │   ├── .env
+        │   └── config.yaml
+        └── web/
+            ├── settings.env
+            └── app.config.js
 ```
 
 Using `--rebase` with `--flat` will output all files directly in the target directory:
@@ -241,7 +237,7 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
     └── app.config.js
 ```
 
-> **Note**: The `dirs` paths in your environment configuration files are always relative to where those files are located. Using `--rebase` changes the base output directory, but preserves the relative structure unless `--flat` is used.
+> **Note**: `file` and `dirs` must be relative paths contained by the effective output root. Absolute paths and traversal outside that root are rejected. `--rebase` writes preserved directory structures below `<path>/.envs`; `--flat` writes directly below `<path>`.
 
 ## API Reference
 
@@ -258,25 +254,30 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
 - `dirs`: Array of directories to generate files in
 - `keys`: Array of dot-notation keys to export (e.g., [".database"])
 - `header`: Optional header comment for generated files
+- `files`: Optional additional filenames using the same export settings
+- `project`: Optional project name used by CLI filtering
+- `prefix`: Optional prefix for flattened `.env` variable names
+
+Generated JavaScript and TypeScript are importable modules; TypeScript output uses a const assertion. YAML and TOML use standards-compliant syntax, and TOML rejects null or undefined values because TOML has no null type. In `.env` output, arrays and leaf objects use JSON text, nested objects are flattened, and nullish values are represented as the string `null`.
 
 ## CLI Usage
 
 The CLI is implemented as a Bun script, ensuring fast execution:
 
 ```bash
-# Make sure you're using Bun
-bun genenvs help
+# Show help
+genenvs help
 
 # Generate configuration
-bun genenvs generate <env-name>
+genenvs generate <env-name>
 
 # Options
-bun genenvs generate dev --dry-run            # Preview changes
-bun genenvs generate prod --cwd ./            # Change working directory
-bun genenvs generate dev --rebase ./output    # Generate files in output directory
-bun genenvs generate dev --rebase ./out --flat # Generate all files in root of output directory
-bun genenvs generate dev --project api,web    # Generate only specific projects
-bun genenvs generate dev --no-env-comments    # Generate without comments in .env files
+genenvs generate dev --dry-run             # Preview changes
+genenvs generate prod --cwd ./             # Change working directory
+genenvs generate dev --rebase ./output     # Generate below ./output/.envs
+genenvs generate dev --rebase ./out --flat # Generate directly below ./out
+genenvs generate dev --project api,web     # Generate only specific projects
+genenvs generate dev --no-env-comments     # Generate without .env comments
 ```
 
 ### CLI Options
@@ -310,12 +311,13 @@ Using `--rebase` will output files to a different directory while preserving str
 ./
 ├── dev.env.ts          # Source configuration
 └── output/            # Rebased output directory
-    ├── api/
-    │   ├── .env
-    │   └── config.yaml
-    └── web/
-        ├── settings.env
-        └── app.config.js
+    └── .envs/
+        ├── api/
+        │   ├── .env
+        │   └── config.yaml
+        └── web/
+            ├── settings.env
+            └── app.config.js
 ```
 
 Using `--rebase` with `--flat` will output all files directly in the target directory:
@@ -365,9 +367,8 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
 
 1. **Command Not Found**
    ```bash
-   # Make sure to run with bun
-   bun genenvs ...  # ✅ Correct
-   genenvs ...      # ❌ Incorrect
+   # Run the installed package binary
+   bunx @atoc/genenvs help
    ```
 
 2. **File Access Issues**
@@ -376,9 +377,9 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
    - Use `--cwd` if running from a different directory
 
 3. **Type Errors**
-   - Make sure TypeScript version is >= 5.0.0
-   - Check that `tsconfig.json` includes necessary paths
-   - Verify Bun types are properly installed
+   - Verify export keys match paths in the declared schema
+   - Ensure export filenames use one of the supported extensions
+   - Run your project's normal TypeScript checker for configuration modules
 
 ### Performance Tips
 
@@ -389,6 +390,20 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
 ## License 
 
 See [LICENSE](./LICENSE) file for the complete terms.
+
+## Development
+
+```bash
+bun install --frozen-lockfile
+bun run test
+bun run typecheck
+bun run lint
+bun run format
+bun run build
+bun run artifact:check
+# Complete clean-install release gate:
+bun run release:check
+```
 
 ## Contact
 twitter: @pleclech

@@ -2,14 +2,22 @@
 !.gitignore
 !.npmignore
 !package.json
+!bunfig.toml
+!biome.json
 !tsconfig.json
+!tsconfig.build.json
 !bun.lockb
 !bun.lock
 !src
 !src/**
+!scripts
+!scripts/**
 !README.md
 !LICENSE
 !CHANGELOG.md
 !CONTRIBUTING.md
 !CODE_OF_CONDUCT.md
 !SECURITY.md
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+graft/

@@ -12,26 +12,54 @@ interface SerializeOptions {
 /**
  * Converts a value to its JavaScript string representation without formatting
  */
-function valueToString(value: unknown): string {
+function valueToString(
+  value: unknown,
+  indent = INDENT,
+  level = 0,
+  descriptions?: Record<string, JsMeta>,
+  parentPath = "",
+): string {
   if (value == null) return "null";
 
   switch (typeof value) {
     case "string":
-      return `"${value.replace(/"/g, '\\"')}"`;
+      return JSON.stringify(value);
     case "number":
+      return Object.is(value, -0) ? "-0" : value.toString();
     case "boolean":
       return value.toString();
     case "object":
-      if (value instanceof Date) return `"${value.toISOString()}"`;
+      if (value instanceof Date) return JSON.stringify(value.toISOString());
       if (Array.isArray(value)) {
         return value.length === 0
           ? "[]"
-          : `[${value.map(valueToString).join(", ")}]`;
+          : `[${value
+              .map((item) =>
+                valueToString(item, indent, level, descriptions, parentPath),
+              )
+              .join(", ")}]`;
       }
-      return "{}"; // Empty object placeholder, full objects handled separately
+      return formatObject(
+        value as Record<string, unknown>,
+        indent,
+        level,
+        descriptions,
+        parentPath,
+      );
     default:
       return "null";
   }
+}
+
+function formatKey(key: string): string {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? key : JSON.stringify(key);
+}
+
+function formatComment(description: string, indent: string): string {
+  return `${description
+    .split(/\r\n|[\n\r\u2028\u2029]/)
+    .map((line) => `${indent}// ${line}`)
+    .join("\n")}\n`;
 }
 
 /**
@@ -53,18 +81,15 @@ function formatObject(
   const items = entries.map(([key, value]) => {
     const fullPath = parentPath ? `${parentPath}.${key}` : key;
     const { description } = descriptions?.[fullPath] ?? {};
-    const comment = description ? `// ${description}\n` : "";
-    const valueStr =
-      typeof value === "object" && value !== null && !Array.isArray(value)
-        ? formatObject(
-            value as Record<string, unknown>,
-            indent,
-            level + 1,
-            descriptions,
-            fullPath,
-          )
-        : valueToString(value);
-    return `${comment}${childIndent}${key}: ${valueStr}`;
+    const comment = description ? formatComment(description, childIndent) : "";
+    const valueStr = valueToString(
+      value,
+      indent,
+      level + 1,
+      descriptions,
+      fullPath,
+    );
+    return `${comment}${childIndent}${formatKey(key)}: ${valueStr}`;
   });
 
   return `{\n${items.join(",\n")}\n${baseIndent}}`;
@@ -78,10 +103,7 @@ function formatObject(
  * @returns The serialized JavaScript string
  */
 export function serializeJsValue(value: unknown, indent = ""): string {
-  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-    return formatObject(value as Record<string, unknown>, indent || INDENT);
-  }
-  return valueToString(value);
+  return valueToString(value, indent || INDENT);
 }
 
 /**

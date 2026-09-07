@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { generateEnv, makeConfig, makeEnv, type } from "./index";
 
 class TestWriter {
@@ -54,7 +55,7 @@ describe("JavaScript Serialization", () => {
 
     const config = makeConfig(env, {
       file: "basic-types.js",
-      dirs: [tempDir],
+      dirs: ["."],
       keys: [".string", ".number", ".boolean", ".nullValue"],
     });
 
@@ -114,7 +115,7 @@ describe("JavaScript Serialization", () => {
 
     const config = makeConfig(env, {
       file: "config.js",
-      dirs: [tempDir],
+      dirs: ["."],
       keys: [".database", ".runtimeConfig"],
     });
 
@@ -146,4 +147,130 @@ describe("JavaScript Serialization", () => {
 
     expect(output).toBe(expected);
   });
+
+  test.each(["js", "ts"] as const)(
+    "%s modules import and round-trip supported values",
+    async (extension) => {
+      const date = new Date("2025-02-03T04:05:06.789Z");
+      const specialString =
+        'quote " slash \\ newline\nempty follows:  separators:\u2028\u2029';
+      const Schema = type({
+        specialString: "string",
+        emptyString: "string",
+        "not-valid": "string",
+        number: "number",
+        boolean: "boolean",
+        nullValue: "null",
+        date: "Date",
+        array: "unknown[]",
+        emptyArray: "unknown[]",
+        emptyObject: "unknown",
+        nested: {
+          child: {
+            selected: "string",
+            omitted: "string",
+          },
+        },
+      });
+      const env = makeEnv(Schema, {
+        specialString,
+        emptyString: "",
+        "not-valid": "quoted key",
+        number: -0,
+        boolean: false,
+        nullValue: null,
+        date,
+        array: [{ key: "value", nested: [1, true, null] }, [], {}],
+        emptyArray: [],
+        emptyObject: {},
+        nested: { child: { selected: "kept", omitted: "not exported" } },
+      });
+      const target = join(tempDir, `round-trip.${extension}`);
+      const config = makeConfig(env, {
+        file: `round-trip.${extension}`,
+        dirs: ["."],
+        keys: [
+          ".specialString",
+          ".emptyString",
+          ".not-valid",
+          ".number",
+          ".boolean",
+          ".nullValue",
+          ".date",
+          ".array",
+          ".emptyArray",
+          ".emptyObject",
+          ".nested.child.selected",
+        ],
+      });
+
+      await generateEnv(
+        false,
+        "round-trip",
+        config,
+        "  ",
+        join(tempDir, "round-trip.env.ts"),
+        tempDir,
+        undefined,
+        false,
+      );
+
+      const generated = await readFile(target, "utf8");
+      const generatedModule = await import(
+        `${pathToFileURL(target).href}?test=${crypto.randomUUID()}`
+      );
+
+      expect(generatedModule.default).toEqual({
+        specialString,
+        emptyString: "",
+        "not-valid": "quoted key",
+        number: -0,
+        boolean: false,
+        nullValue: null,
+        date: date.toISOString(),
+        array: [{ key: "value", nested: [1, true, null] }, [], {}],
+        emptyArray: [],
+        emptyObject: {},
+        nested: { child: { selected: "kept" } },
+      });
+      expect(Object.is(generatedModule.default.number, -0)).toBe(true);
+      expect(generated.endsWith(" as const;\n")).toBe(extension === "ts");
+    },
+  );
+
+  test.each(["js", "ts"] as const)(
+    "%s headers and descriptions cannot inject module syntax",
+    async (extension) => {
+      const Schema = type({
+        value: type("string").describe(
+          "description\u2028export const descriptionInjected = true",
+        ),
+      });
+      const env = makeEnv(Schema, { value: "safe" });
+      const target = join(tempDir, `comments.${extension}`);
+      const config = makeConfig(env, {
+        file: `comments.${extension}`,
+        dirs: ["."],
+        keys: [".value"],
+        header: "header\rexport const headerInjected = true",
+      });
+
+      await generateEnv(
+        false,
+        "comments",
+        config,
+        "  ",
+        join(tempDir, "comments.env.ts"),
+        tempDir,
+      );
+
+      const generatedModule = await import(
+        `${pathToFileURL(target).href}?test=${crypto.randomUUID()}`
+      );
+
+      expect(generatedModule.default).toEqual({ value: "safe" });
+      expect(generatedModule.headerInjected).toBeUndefined();
+      expect(generatedModule.descriptionInjected).toBeUndefined();
+    },
+  );
 });

@@ -26,361 +26,133 @@ describe("YAML Serialization", () => {
     writer = new TestWriter();
   });
 
-  test("Compact Arrays - Small primitives should use inline format", async () => {
+  test("round-trips supported values and unusual keys through Bun YAML", async () => {
+    const date = new Date("2025-02-03T04:05:06.789Z");
     const Schema = type({
-      numbers: "number[]",
-      strings: "string[]",
-      mixed: "(string|number|boolean)[]",
+      config: {
+        text: "string",
+        emptyString: "string",
+        true: "string",
+        "key: # value": "string",
+        boolean: "boolean",
+        number: "number",
+        nullValue: "null",
+        date: "Date",
+        array: "unknown[]",
+        emptyArray: "unknown[]",
+        emptyObject: "object",
+        nested: { child: "string" },
+      },
     });
-
     const input = {
-      numbers: [1, 2],
-      strings: ["a", "b"],
-      mixed: ["x", 1, true],
+      config: {
+        text: 'quote " slash \\ newline\n colon: hash# tab\t separators:\u2028\u2029',
+        emptyString: "",
+        true: "string key",
+        "key: # value": "unusual key",
+        boolean: false,
+        number: 42.5,
+        nullValue: null,
+        date,
+        array: [{ id: 1, values: ["a", true, null] }, [], {}],
+        emptyArray: [],
+        emptyObject: {},
+        nested: { child: "value" },
+      },
     };
-
     const env = makeEnv(Schema, input);
-
     const config = makeConfig(env, {
-      file: "compact-arrays.yaml",
-      dirs: [tempDir],
-      keys: [".numbers", ".strings", ".mixed"],
-      yaml: {
-        maxCompactArrayLength: 3,
-      },
+      file: "round-trip.yaml",
+      dirs: ["."],
+      keys: [".config"],
     });
 
     await generateEnv(
       true,
-      "compact-arrays",
+      "round-trip",
       config,
       "",
-      join(tempDir, "compact-arrays.yaml"),
+      join(tempDir, "round-trip.env.ts"),
       tempDir,
       writer,
     );
 
-    const output = writer.toString().split("\n\n")[1];
-    const expected = `numbers:
-  - 1
-  - 2
-strings:
-  - "a"
-  - "b"
-mixed:
-  - "x"
-  - 1
-  - true`;
-
-    expect(output.trim()).toBe(expected);
+    expect(Bun.YAML.parse(writer.toString())).toEqual({
+      config: { ...input.config, date: date.toISOString() },
+    });
   });
 
-  test("Block Arrays - Large or complex items should use block format", async () => {
+  test("selected nested paths retain their ancestor structure", async () => {
     const Schema = type({
-      longList: "string[]",
-      objectItems: type("object[]"),
-    });
-
-    const env = makeEnv(Schema, {
-      longList: ["one", "two", "three", "four", "five"],
-      objectItems: [
-        { id: 1, name: "first" },
-        { id: 2, name: "second" },
-      ],
-    });
-
-    const config = makeConfig(env, {
-      file: "block-arrays.yaml",
-      dirs: [tempDir],
-      keys: [".longList", ".objectItems"],
-      yaml: {
-        maxCompactArrayLength: 3,
+      database: {
+        credentials: { password: "string", user: "string" },
+        host: "string",
       },
     });
-
-    await generateEnv(
-      true,
-      "block-arrays",
-      config,
-      "",
-      join(tempDir, "block-arrays.yaml"),
-      tempDir,
-      writer,
-    );
-
-    const output = writer.toString().split("\n\n")[1];
-    const expected = `longList:
-  - "one"
-  - "two"
-  - "three"
-  - "four"
-  - "five"
-objectItems:
-  - id: 1
-    name: "first"
-  - id: 2
-    name: "second"`;
-
-    expect(output.trim()).toBe(expected);
-  });
-
-  test("Compact Objects - Small objects should use inline format", async () => {
-    const Schema = type({
-      point: type({
-        x: "number",
-        y: "number",
-      }),
-      metadata: type({
-        id: "string",
-        type: "string",
-      }),
-    });
-
-    const env = makeEnv(Schema, {
-      point: { x: 10, y: 20 },
-      metadata: { id: "123", type: "test" },
-    });
-
-    const config = makeConfig(env, {
-      file: "compact-objects.yaml",
-      dirs: [tempDir],
-      keys: [".point", ".metadata"],
-      yaml: {
-        maxCompactItems: 2,
-      },
-    });
-
-    await generateEnv(
-      true,
-      "compact-objects",
-      config,
-      "",
-      join(tempDir, "compact-objects.yaml"),
-      tempDir,
-      writer,
-    );
-
-    const output = writer.toString().split("\n\n")[1];
-    const expected = `point:
-  x: 10
-  y: 20
-metadata:
-  id: "123"
-  type: "test"`;
-
-    expect(output.trim()).toBe(expected);
-  });
-
-  test("Block Objects - Nested or complex objects should use block format", async () => {
-    const Schema = type({
-      database: type({
-        connection: type({
-          host: "string",
-          port: "number",
-        }),
-        credentials: type({
-          username: "string",
-          password: "string",
-        }),
-        options: type({
-          timeout: "number",
-          retries: "number",
-        }),
-      }),
-    });
-
     const env = makeEnv(Schema, {
       database: {
-        connection: {
-          host: "localhost",
-          port: 5432,
-        },
-        credentials: {
-          username: "user",
-          password: "pass",
-        },
-        options: {
-          timeout: 3000,
-          retries: 3,
-        },
+        credentials: { password: "secret", user: "omitted" },
+        host: "omitted",
       },
     });
-
     const config = makeConfig(env, {
-      file: "block-objects.yaml",
-      dirs: [tempDir],
-      keys: [".database"],
-      yaml: {
-        maxCompactItems: 2,
-      },
+      file: "selected.yml",
+      dirs: ["."],
+      keys: [".database.credentials.password"],
     });
 
     await generateEnv(
       true,
-      "block-objects",
+      "selected",
       config,
       "",
-      join(tempDir, "block-objects.yaml"),
+      join(tempDir, "selected.env.ts"),
       tempDir,
       writer,
     );
 
-    const output = writer.toString().split("\n\n")[1];
-    const expected = `database:
-  connection:
-    host: "localhost"
-    port: 5432
-  credentials:
-    username: "user"
-    password: "pass"
-  options:
-    timeout: 3000
-    retries: 3`;
-
-    expect(output.trim()).toBe(expected);
+    expect(Bun.YAML.parse(writer.toString())).toEqual({
+      database: { credentials: { password: "secret" } },
+    });
   });
 
-  test("Mixed Format - Combination of compact and block styles", async () => {
+  test("headers and descriptions remain valid YAML comments", async () => {
     const Schema = type({
-      simple: type({
-        id: "string",
-        active: "boolean",
-      }),
-      complex: type({
-        settings: type({
-          theme: "string",
-          features: "string[]",
-        }),
-        users: type("object[]"),
-      }),
+      value: type("string").describe(
+        "description\rdescriptionInjected: true\u0000",
+      ),
     });
-
-    const env = makeEnv(Schema, {
-      simple: { id: "test", active: true },
-      complex: {
-        settings: {
-          theme: "dark",
-          features: ["a", "b", "c", "d"],
-        },
-        users: [
-          { id: 1, name: "user1" },
-          { id: 2, name: "user2" },
-        ],
-      },
-    });
-
+    const env = makeEnv(Schema, { value: "safe" });
     const config = makeConfig(env, {
-      file: "mixed-format.yaml",
-      dirs: [tempDir],
-      keys: [".simple", ".complex"],
-      yaml: {
-        maxCompactItems: 2,
-        maxCompactArrayLength: 3,
-      },
+      file: "comments.yaml",
+      dirs: ["."],
+      keys: [".value"],
+      header: "header\u2028headerInjected: true\u0000",
     });
 
     await generateEnv(
       true,
-      "mixed-format",
+      "comments",
       config,
       "",
-      join(tempDir, "mixed-format.yaml"),
+      join(tempDir, "comments.env.ts"),
       tempDir,
       writer,
     );
 
-    const output = writer.toString().split("\n\n")[1];
-    const expected = `simple:
-  id: "test"
-  active: true
-complex:
-  settings:
-    theme: "dark"
-    features:
-      - "a"
-      - "b"
-      - "c"
-      - "d"
-  users:
-    - id: 1
-      name: "user1"
-    - id: 2
-      name: "user2"`;
-
-    expect(output.trim()).toBe(expected);
+    expect(Bun.YAML.parse(writer.toString())).toEqual({ value: "safe" });
   });
 
-  test("Array Items Compaction - Objects in arrays should follow object compaction rules", async () => {
-    const Schema = type({
-      simpleObjects: type("object[]"),
-      complexObjects: type("object[]"),
+  test("compact-format options are rejected by the public type contract", () => {
+    const Schema = type({ value: "string" });
+    const env = makeEnv(Schema, { value: "safe" });
+
+    makeConfig(env, {
+      file: "config.yaml",
+      dirs: ["."],
+      keys: [".value"],
+      // @ts-expect-error YAML compaction options are not supported
+      yaml: { maxCompactItems: 2 },
     });
-
-    const env = makeEnv(Schema, {
-      simpleObjects: [
-        { x: 1, y: 2 },
-        { x: 3, y: 4 },
-      ],
-      complexObjects: [
-        {
-          name: "complex1",
-          settings: {
-            enabled: true,
-            values: [1, 2, 3],
-          },
-        },
-        {
-          name: "complex2",
-          settings: {
-            enabled: false,
-            values: [4, 5, 6],
-          },
-        },
-      ],
-    });
-
-    const config = makeConfig(env, {
-      file: "array-items.yaml",
-      dirs: [tempDir],
-      keys: [".simpleObjects", ".complexObjects"],
-      yaml: {
-        maxCompactItems: 2,
-        maxCompactArrayLength: 3,
-      },
-    });
-
-    await generateEnv(
-      true,
-      "array-items",
-      config,
-      "",
-      join(tempDir, "array-items.yaml"),
-      tempDir,
-      writer,
-    );
-
-    const output = writer.toString().split("\n\n")[1];
-    const expected = `simpleObjects:
-  - x: 1
-    y: 2
-  - x: 3
-    y: 4
-complexObjects:
-  - name: "complex1"
-    settings:
-      enabled: true
-      values:
-        - 1
-        - 2
-        - 3
-  - name: "complex2"
-    settings:
-      enabled: false
-      values:
-        - 4
-        - 5
-        - 6`;
-
-    expect(output.trim()).toBe(expected);
   });
 });

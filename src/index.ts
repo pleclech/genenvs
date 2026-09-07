@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 
 import path from "node:path";
 import { ArkErrors } from "arktype";
@@ -106,22 +106,41 @@ export type ExportEnv<T extends ExportEnvSchema> = {
  * @param defaultValue - Default value if env var is not set
  * @returns The environment variable value or default value
  */
-export function getEnvVar<T extends string | number | boolean>(
+export function getEnvVar(name: string, defaultValue: string): string;
+export function getEnvVar(name: string, defaultValue: number): number;
+export function getEnvVar(name: string, defaultValue: boolean): boolean;
+export function getEnvVar(
   name: string,
-  defaultValue: T,
-): T {
+  defaultValue: string | number | boolean,
+): string | number | boolean;
+export function getEnvVar(
+  name: string,
+  defaultValue: string | number | boolean,
+): string | number | boolean {
   const val = process.env[name];
   if (val === undefined) {
     return defaultValue;
   }
 
   switch (typeof defaultValue) {
-    case "number":
-      return (Number(val) || defaultValue) as T;
+    case "number": {
+      if (val.trim() === "") return defaultValue;
+      const numberValue = Number(val);
+      return Number.isFinite(numberValue) ? numberValue : defaultValue;
+    }
     case "boolean":
-      return (val.toLowerCase() === "true" || val === "1") as T;
+      switch (val.toLowerCase()) {
+        case "true":
+        case "1":
+          return true;
+        case "false":
+        case "0":
+          return false;
+        default:
+          return defaultValue;
+      }
     default:
-      return val as T;
+      return val;
   }
 }
 
@@ -131,10 +150,17 @@ export function getEnvVar<T extends string | number | boolean>(
  * @param defaultValue - Default value if env var is not set
  * @returns A function that returns the environment variable value
  */
-export function envVar<T extends string | number | boolean>(
+export function envVar(name: string, defaultValue: string): () => string;
+export function envVar(name: string, defaultValue: number): () => number;
+export function envVar(name: string, defaultValue: boolean): () => boolean;
+export function envVar(
   name: string,
-  defaultValue: T,
-): () => T {
+  defaultValue: string | number | boolean,
+): () => string | number | boolean;
+export function envVar(
+  name: string,
+  defaultValue: string | number | boolean,
+): () => string | number | boolean {
   return () => getEnvVar(name, defaultValue);
 }
 
@@ -169,26 +195,20 @@ export function trimEnd(str: string, char: string): string {
 /**
  * Creates a configuration object for managing environment variables
  * @template T - Type of the environment object
- * @template R - Type of the export configuration
  * @param env - Environment object
  * @param paths - Export configurations
  * @returns Environment configuration object
  */
-export function makeConfig<
-  T extends ExportEnvSchema,
-  R extends Prettify<ExportConfig<DotPaths<T>>>,
->(env: T, ..._paths: Array<R>): Prettify<ExportEnv<T>> {
-  const paths = [..._paths];
-
-  // if files is not empty we need to append new paths to the existing ones using the same keys and replacing each time the file field
-  for (const p of paths) {
-    if (p.files && p.files.length > 0) {
-      for (const f of p.files) {
-        paths.push({ ...p, file: f, files: undefined });
-      }
-      p.files = undefined;
-    }
-  }
+export function makeConfig<T extends ExportEnvSchema>(
+  env: T,
+  ..._paths: Array<Prettify<ExportConfig<DotPaths<T>>>>
+): Prettify<ExportEnv<T>> {
+  const paths = _paths.flatMap(({ files, ...config }) =>
+    Array.from(new Set([config.file, ...(files ?? [])]), (file) => ({
+      ...config,
+      file,
+    })),
+  );
 
   const r = {
     env,
@@ -215,14 +235,13 @@ export function makeEnv<T extends Record<string, unknown>>(
   a: DeepPartialReadonly<T>,
   ...rest: DeepPartialReadonly<T>[]
 ): Prettify<Readonly<T & ExportEnvSchema>> {
-  // @ts-expect-error
-  delete a.$schema;
   let tmp: typeof a;
   try {
     tmp = structuredClone(a);
   } catch (_error) {
     tmp = _.cloneDeep(a);
   }
+  delete (tmp as Record<string, unknown>).$schema;
 
   for (const b of rest) {
     _.mergeWith(tmp, b, (_a, b) => {
@@ -376,6 +395,21 @@ interface Writer {
   write(chunk: string): boolean | number | Promise<number>;
 }
 
+function escapeCommentControlCharacters(value: string): string {
+  return Array.from(value, (character) => {
+    const code = character.charCodeAt(0);
+    const isDisallowedControl =
+      code <= 0x08 ||
+      code === 0x0b ||
+      code === 0x0c ||
+      (code >= 0x0e && code <= 0x1f) ||
+      code === 0x7f;
+    return isDisallowedControl
+      ? `\\u${code.toString(16).padStart(4, "0")}`
+      : character;
+  }).join("");
+}
+
 type Field = {
   key: string;
   value?: {
@@ -449,20 +483,12 @@ export async function generateEnv<T extends ExportEnvSchema>(
 ) {
   const isProjectsFiltered = _projects && _projects.length > 0;
   const projects = new Set(_projects ?? []);
-
-  const parentDir = path.dirname(baseDir);
-
-  const files: Record<string, Writer> = {};
-
-  const filesContext: Record<
-    string,
-    {
-      groupNameWritten: Record<string, boolean>;
-    }
-  > = {};
+  const outputRoot = path.resolve(baseDir);
+  const plannedFiles = new Map<string, string[]>();
+  const descriptions = getSchemaDescriptions(_config.env.$schema);
 
   const filteredConfig = _config.paths.filter((config) => {
-    if (isProjectsFiltered && !projects.has(config.project ?? "")) {
+    if (isProjectsFiltered && !projects.has(config.project ?? "default")) {
       return false;
     }
     return true;
@@ -470,14 +496,21 @@ export async function generateEnv<T extends ExportEnvSchema>(
 
   // we need to check that all projects in the set exists
   const missingProjects = Array.from(projects).filter(
-    (project) => !filteredConfig.some((config) => config.project === project),
+    (project) =>
+      !filteredConfig.some(
+        (config) => (config.project ?? "default") === project,
+      ),
   );
   if (missingProjects.length > 0) {
     throw new Error(`Projects not found: ${missingProjects.join(", ")}`);
   }
 
   for (const config of filteredConfig) {
-    const file = trimStart(config.file, "/");
+    if (path.isAbsolute(config.file)) {
+      throw new Error(`output file path <${config.file}> must be relative`);
+    }
+
+    const file = config.file;
 
     let fileExt = path.extname(file);
     if (!fileExt) {
@@ -515,45 +548,29 @@ export async function generateEnv<T extends ExportEnvSchema>(
 
     const keys = minimizeKeys(config.keys);
 
-    for (let dir of config.dirs) {
-      dir = `${trimEnd(dir, "/")}/`;
-      const filename = flat ? path.basename(file) : `${dir}${file}`;
-      const absPath = path.resolve(baseDir, filename);
+    for (const dir of config.dirs) {
+      if (path.isAbsolute(dir)) {
+        throw new Error(`output directory path <${dir}> must be relative`);
+      }
 
-      let writer = files[absPath];
-      let fileContext = filesContext[absPath];
+      const filename = flat ? path.basename(file) : path.join(dir, file);
+      const absPath = path.resolve(outputRoot, filename);
+      const relativePath = path.relative(outputRoot, absPath);
+      const isOutsideOutputRoot =
+        relativePath === ".." ||
+        relativePath.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relativePath);
 
-      const initialized = !!writer;
+      if (isOutsideOutputRoot) {
+        throw new Error(
+          `in file "${modFIlename}" destination <${filename}> resolving to <${absPath}> must be inside the output root <${outputRoot}>`,
+        );
+      }
 
-      if (!initialized) {
-        const absDir = path.dirname(absPath);
-        if (!absDir.startsWith(parentDir)) {
-          throw new Error(
-            `in file "${modFIlename}" path <${dir}> resolving to <${absPath}> must be inside <${parentDir}>`,
-          );
-        }
-
-        if (!dryRun) {
-          await mkdir(absDir, { recursive: true });
-        }
-
-        if (dryRun) {
-          writer = testWriter ?? Bun.stdout;
-        } else {
-          const bunFile = Bun.file(absPath);
-          await Bun.write(bunFile, "");
-          writer = bunFile.writer();
-        }
-
-        console.log(`generating env file: ${envName} → ${absPath}`);
-
-        files[absPath] = writer;
-
-        fileContext = {
-          groupNameWritten: {},
-        };
-
-        filesContext[absPath] = fileContext;
+      let output = plannedFiles.get(absPath);
+      if (!output) {
+        output = [];
+        plannedFiles.set(absPath, output);
 
         if (!noEnvComments) {
           let header = `file generated on: ${new Date()} - do not edit all modification will be lost !\n`;
@@ -561,22 +578,22 @@ export async function generateEnv<T extends ExportEnvSchema>(
           if (config.header) {
             header = `${header}\n${config.header}`;
           }
-          const tmp = header.split("\n");
+          const tmp = header.split(/\r\n|[\n\r\u2028\u2029]/);
           for (let line of tmp) {
             line = line.trimEnd();
             if (line === "") {
-              writer.write("\n");
+              output.push("\n");
             } else {
-              writer.write(`${commentPrefix}${line.trimEnd()}\n`);
+              const safeLine = escapeCommentControlCharacters(line);
+              output.push(`${commentPrefix}${safeLine}\n`);
             }
           }
         }
       }
 
       let jsObject: Record<string, unknown> | null = null;
+      let yamlObject: Record<string, unknown> | null = null;
       let tomlObject: Record<string, unknown> | null = null;
-
-      const descriptions = getSchemaDescriptions(_config.env.$schema);
 
       for (const key of keys) {
         const objPaths = key.split(".");
@@ -615,22 +632,23 @@ export async function generateEnv<T extends ExportEnvSchema>(
                   noComments: noEnvComments,
                 },
               );
-              writer.write(envValue);
-              writer.write("\n");
+              output.push(envValue, "\n");
             }
             break;
           case "YAML":
             {
-              // For YAML format, we want to maintain the object structure
-              // but ensure proper formatting
-              const key = cleanPaths[cleanPaths.length - 1];
-              writer.write(
-                serializeObject(
-                  { [key]: value },
-                  { format: "YAML", indent: "", descriptions },
-                ),
-              );
-              writer.write("\n"); // Add newline between different keys
+              if (!yamlObject) yamlObject = {};
+              let childObject = yamlObject;
+              const lastKey = cleanPaths.pop();
+              for (const objPath of cleanPaths) {
+                const nextObject = (childObject[objPath] ?? {}) as Record<
+                  string,
+                  unknown
+                >;
+                childObject[objPath] = nextObject;
+                childObject = nextObject;
+              }
+              childObject[lastKey as keyof typeof childObject] = value;
             }
             break;
           case "TOML":
@@ -651,30 +669,52 @@ export async function generateEnv<T extends ExportEnvSchema>(
 
       // Write the complete JS object at once
       if (jsObject) {
-        const output = serializeObject(jsObject, {
+        const serialized = serializeObject(jsObject, {
           format: fileType,
           indent: fileIndent,
           descriptions,
         });
-        if (output.trim() !== "") {
-          writer.write(output);
-          writer.write("\n");
+        if (serialized.trim() !== "") {
+          output.push(serialized, "\n");
+        }
+      }
+
+      if (yamlObject) {
+        const serialized = serializeObject(yamlObject, {
+          format: "YAML",
+          indent: "",
+          descriptions,
+        });
+        if (serialized.trim() !== "") {
+          output.push(serialized, "\n");
         }
       }
 
       // Write the complete TOML object at once
       if (tomlObject) {
-        const output = serializeObject(tomlObject, {
+        const serialized = serializeObject(tomlObject, {
           format: "TOML",
           indent: "",
           descriptions,
         });
-        if (output.trim() !== "") {
-          writer.write(output);
-          writer.write("\n");
+        if (serialized.trim() !== "") {
+          output.push(serialized, "\n");
         }
       }
     }
+  }
+
+  for (const [absPath, chunks] of plannedFiles) {
+    const output = chunks.join("");
+    console.log(`generating env file: ${envName} → ${absPath}`);
+
+    if (dryRun) {
+      await (testWriter ?? Bun.stdout).write(output);
+      continue;
+    }
+
+    await mkdir(path.dirname(absPath), { recursive: true });
+    await Bun.write(absPath, output);
   }
 }
 
@@ -1008,7 +1048,7 @@ export const baseEnv = makeEnv(AppSchema, {
 // This defines the output format, location, and which config to export
 export const config = makeConfig(baseEnv, {
   file: ".env",           // Output filename
-  dirs: ["./env-examples"],  // Generate in dedicated examples directory
+  dirs: ["."],            // Generate beside these configuration files
   keys: [".database"],  // Which parts of config to export (dot notation)
   header: "Generated by genenvs - edit the .env.ts files, not this .env file!"
 });
@@ -1180,6 +1220,7 @@ async function runCli() {
     if (command.options.cwd !== process.cwd()) {
       const targetDir = await validateDirectory(command.options.cwd);
       process.chdir(targetDir);
+      command.options.cwd = targetDir;
       console.log(`Changed working directory to: ${targetDir}`);
     }
 
@@ -1188,17 +1229,15 @@ async function runCli() {
       // get absolute path
       const rebaseDir = path.resolve(command.options.rebase);
 
-      // check if it exists and is a directory
+      // Reject existing files, but let generation create directories only after
+      // the complete export plan has passed validation.
       try {
-        const stat = await Bun.file(rebaseDir).stat();
-        if (stat.isFile()) {
+        const rebaseStat = await stat(rebaseDir);
+        if (!rebaseStat.isDirectory()) {
           throw new Error(`Path is not a directory: ${command.options.rebase}`);
         }
-        if (!stat.isDirectory()) {
-          await mkdir(rebaseDir, { recursive: true });
-        }
-      } catch (_error) {
-        await mkdir(rebaseDir, { recursive: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
 
       const envDir = command.options.flat

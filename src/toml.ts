@@ -3,7 +3,7 @@ export type TomlValue =
   | string
   | number
   | boolean
-  | null
+  | Date
   | TomlArray
   | TomlObject;
 export type TomlArray = TomlValue[];
@@ -13,71 +13,155 @@ type TomlMeta = {
   description: string;
 };
 
-function serializeTomlValue(value: unknown): string {
-  if (value === null || value === undefined) return "null";
-  if (typeof value === "string") return `"${value}"`;
-  if (typeof value === "number" || typeof value === "boolean")
-    return String(value);
-  if (Array.isArray(value)) return serializeTomlArray(value);
-  if (typeof value === "object")
-    return serializeTomlInlineObject(value as TomlObject);
-  return "null";
+type TomlSection = {
+  path: string[];
+  lines: string[];
+};
+
+function quoteTomlString(value: string): string {
+  return JSON.stringify(value).replace(/\u007f/g, "\\u007F");
 }
 
-function serializeTomlArray(array: unknown[]): string {
-  if (array.length === 0) return "[]";
-  return `[${array.map(serializeTomlValue).join(", ")}]`;
+function formatTomlKey(key: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : quoteTomlString(key);
 }
 
-function serializeTomlInlineObject(obj: TomlObject): string {
+function escapeCommentControlCharacters(value: string): string {
+  return Array.from(value, (character) => {
+    const code = character.charCodeAt(0);
+    const isDisallowedControl =
+      code <= 0x08 ||
+      code === 0x0b ||
+      code === 0x0c ||
+      (code >= 0x0e && code <= 0x1f) ||
+      code === 0x7f;
+    return isDisallowedControl
+      ? `\\u${code.toString(16).padStart(4, "0")}`
+      : character;
+  }).join("");
+}
+
+function formatTomlComment(description: string): string {
+  return description
+    .split(/\r\n|[\n\r\u2028\u2029]/)
+    .map((line) => `# ${escapeCommentControlCharacters(line)}`)
+    .join("\n");
+}
+
+function unsupportedTomlValue(path: string[], value: unknown): never {
+  const valueType = value === null ? "null" : typeof value;
+  const keyPath = path.length > 0 ? path.join(".") : "<root>";
+  throw new Error(
+    `Unsupported TOML value at ${keyPath}: ${valueType} is not supported`,
+  );
+}
+
+function serializeTomlNumber(value: number): string {
+  if (Number.isNaN(value)) return "nan";
+  if (value === Number.POSITIVE_INFINITY) return "inf";
+  if (value === Number.NEGATIVE_INFINITY) return "-inf";
+  if (Object.is(value, -0)) return "-0.0";
+  if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+    return value.toExponential();
+  }
+  return String(value);
+}
+
+function serializeTomlValue(value: unknown, path: string[]): string {
+  if (value === null || value === undefined) {
+    return unsupportedTomlValue(path, value);
+  }
+  if (typeof value === "string") return quoteTomlString(value);
+  if (typeof value === "number") return serializeTomlNumber(value);
+  if (typeof value === "boolean") return String(value);
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      throw new Error(
+        `Unsupported TOML value at ${path.join(".")}: invalid Date`,
+      );
+    }
+    return value.toISOString();
+  }
+  if (Array.isArray(value)) return serializeTomlArray(value, path);
+  if (typeof value === "object") {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      return unsupportedTomlValue(path, value);
+    }
+    return serializeTomlInlineObject(value as Record<string, unknown>, path);
+  }
+  return unsupportedTomlValue(path, value);
+}
+
+function serializeTomlArray(array: unknown[], path: string[]): string {
+  return `[${array
+    .map((value, index) => serializeTomlValue(value, [...path, String(index)]))
+    .join(", ")}]`;
+}
+
+function serializeTomlInlineObject(
+  obj: Record<string, unknown>,
+  path: string[],
+): string {
   const entries = Object.entries(obj)
-    .map(([k, v]) => `${k}: ${serializeTomlValue(v)}`)
+    .map(
+      ([key, value]) =>
+        `${formatTomlKey(key)} = ${serializeTomlValue(value, [...path, key])}`,
+    )
     .join(", ");
   return `{ ${entries} }`;
+}
+
+function isTomlTable(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object") return false;
+  if (Array.isArray(value) || value instanceof Date) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 function buildTomlStructure(
   obj: Record<string, unknown>,
   descriptions?: Record<string, TomlMeta>,
-): Map<string, string[]> {
-  const sections = new Map<string, string[]>();
+): Map<string, TomlSection> {
+  const sections = new Map<string, TomlSection>();
 
-  function addSection(path: string, value: unknown) {
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
-      const section = sections.get(path) || [];
-      if (path === "") {
-        section.push(`${String(path)} = ${serializeTomlValue(value)}`);
-      }
-      sections.set(path, section);
-      return;
+  function getSection(path: string[]): TomlSection {
+    const sectionKey = path.map(formatTomlKey).join(".");
+    let section = sections.get(sectionKey);
+    if (!section) {
+      section = { path, lines: [] };
+      sections.set(sectionKey, section);
     }
+    return section;
+  }
 
-    const entries = Object.entries(value as Record<string, unknown>);
-    for (const [key, val] of entries) {
-      const newPath = path ? `${path}.${key}` : key;
+  function addTable(table: Record<string, unknown>, path: string[]) {
+    const section = getSection(path);
 
-      if (typeof val === "object" && val !== null && !Array.isArray(val)) {
-        // Create section for nested object
-        const section = sections.get(path) || [];
-        sections.set(path, section);
-        addSection(newPath, val);
-      } else {
-        // Add value to current section
-        const section = sections.get(path) || [];
-        const { description } = descriptions?.[newPath] ?? {};
-        const comment = description ? `# ${description}\n` : "";
-        section.push(`${comment}${key} = ${serializeTomlValue(val)}`);
-        sections.set(path, section);
+    for (const [key, value] of Object.entries(table)) {
+      const valuePath = [...path, key];
+      if (isTomlTable(value)) {
+        addTable(value, valuePath);
+        continue;
       }
+
+      const { description } = descriptions?.[valuePath.join(".")] ?? {};
+      const comment = description ? `${formatTomlComment(description)}\n` : "";
+      section.lines.push(
+        `${comment}${formatTomlKey(key)} = ${serializeTomlValue(
+          value,
+          valuePath,
+        )}`,
+      );
     }
   }
 
-  addSection("", obj);
+  addTable(obj, []);
   return sections;
 }
 
 /**
- * Serializes an object to a TOML string
+ * Serializes an object to a string accepted by TOML 1.0 readers.
  * @param obj - The object to serialize
  * @returns The serialized TOML string
  */
@@ -85,24 +169,21 @@ export function serializeTomlObject(
   obj: Record<string, unknown>,
   descriptions?: Record<string, TomlMeta>,
 ): string {
-  const sections = buildTomlStructure(obj, descriptions);
+  const sections = Array.from(buildTomlStructure(obj, descriptions).values());
   const output: string[] = [];
 
-  // Sort sections by path depth and name
-  const sortedPaths = Array.from(sections.keys()).sort((a, b) => {
-    const depthA = a.split(".").length;
-    const depthB = b.split(".").length;
-    if (depthA !== depthB) return depthA - depthB;
-    return a.localeCompare(b);
+  sections.sort((a, b) => {
+    if (a.path.length !== b.path.length) return a.path.length - b.path.length;
+    return a.path.join(".").localeCompare(b.path.join("."));
   });
 
-  for (const path of sortedPaths) {
-    const lines = sections.get(path) || [];
-    if (lines.length === 0) continue;
-
+  for (const section of sections) {
+    if (section.path.length === 0 && section.lines.length === 0) continue;
     if (output.length > 0) output.push("");
-    if (path) output.push(`[${path}]`);
-    output.push(...lines);
+    if (section.path.length > 0) {
+      output.push(`[${section.path.map(formatTomlKey).join(".")}]`);
+    }
+    output.push(...section.lines);
   }
 
   return output.join("\n");

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { generateEnv, makeConfig, makeEnv, type } from "./index";
 
 class TestWriter {
@@ -24,6 +24,31 @@ class TestWriter {
     );
     return contentLines.join("\n");
   }
+}
+
+async function loadWithBun(
+  file: string,
+  keys: string[],
+): Promise<Record<string, string | null>> {
+  const script = `const keys = ${JSON.stringify(
+    keys,
+  )}; process.stdout.write(JSON.stringify(Object.fromEntries(keys.map((key) => [key, process.env[key] ?? null]))));`;
+  const subprocess = Bun.spawn(
+    [process.execPath, `--env-file=${file}`, "-e", script],
+    {
+      cwd: dirname(file),
+      env: {},
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(subprocess.stdout).text(),
+    new Response(subprocess.stderr).text(),
+    subprocess.exited,
+  ]);
+  if (exitCode !== 0) throw new Error(stderr);
+  return JSON.parse(stdout);
 }
 
 describe("ENV Serialization", () => {
@@ -54,7 +79,7 @@ describe("ENV Serialization", () => {
 
     const config = makeConfig(env, {
       file: "basic-types.env",
-      dirs: [tempDir],
+      dirs: ["."],
       keys: [".string", ".number", ".boolean", ".nullValue"],
     });
 
@@ -98,7 +123,7 @@ describe("ENV Serialization", () => {
 
     const config = makeConfig(env, {
       file: "arrays.env",
-      dirs: [tempDir],
+      dirs: ["."],
       keys: [".numbers", ".strings", ".mixed", ".empty"],
     });
 
@@ -115,8 +140,8 @@ describe("ENV Serialization", () => {
     const output = writer.getContentAfterHeader();
     const expected = [
       'NUMBERS="[1,2,3]"',
-      'STRINGS="[\\"a\\",\\"b\\",\\"c\\"]"',
-      'MIXED="[\\"x\\",1,true]"',
+      `STRINGS='["a","b","c"]'`,
+      `MIXED='["x",1,true]'`,
       'EMPTY="[]"',
     ].join("\n");
 
@@ -150,7 +175,7 @@ describe("ENV Serialization", () => {
 
     const config = makeConfig(env, {
       file: "nested.env",
-      dirs: [tempDir],
+      dirs: ["."],
       keys: [".database"],
     });
 
@@ -213,7 +238,7 @@ describe("ENV Serialization", () => {
 
     const config = makeConfig(env, {
       file: "mixed.env",
-      dirs: [tempDir],
+      dirs: ["."],
       keys: [".app"],
     });
 
@@ -231,8 +256,8 @@ describe("ENV Serialization", () => {
     const expected = [
       'APP_NAME="test-app"',
       'APP_VERSION="1.0.0"',
-      'APP_FEATURES="[\\"auth\\",\\"api\\",\\"logs\\"]"',
-      'APP_DATABASE_HOSTS="[{\\"host\\":\\"primary\\",\\"port\\":5432},{\\"host\\":\\"replica\\",\\"port\\":5433}]"',
+      `APP_FEATURES='["auth","api","logs"]'`,
+      `APP_DATABASE_HOSTS='[{"host":"primary","port":5432},{"host":"replica","port":5433}]'`,
       "APP_DATABASE_SETTINGS_TIMEOUT=1000",
       "APP_DATABASE_SETTINGS_RETRIES=3",
     ].join("\n");
@@ -263,7 +288,7 @@ describe("ENV Serialization", () => {
 
     const config = makeConfig(env, {
       file: "prefixed.env",
-      dirs: [tempDir],
+      dirs: ["."],
       keys: [".host", ".port", ".settings"],
       prefix: "MYAPP",
     });
@@ -287,5 +312,175 @@ describe("ENV Serialization", () => {
     ].join("\n");
 
     expect(output).toBe(expected);
+  });
+
+  test("Bun loads special strings and structured values without data loss", async () => {
+    const Schema = type({
+      quote: "string",
+      backslash: "string",
+      multiline: "string",
+      empty: "string",
+      significant: "string",
+      number: "number",
+      boolean: "boolean",
+      nullValue: "null",
+      array: "unknown[]",
+      object: "object",
+      emptyArray: "unknown[]",
+      emptyObject: "object",
+    });
+    const input = {
+      quote: `double " and single ' quotes`,
+      backslash: String.raw`C:\temp\new\file`,
+      multiline: "first line\nsecond line\rthird line",
+      empty: "",
+      significant: "  #hash = value $GENENVS_MISSING  ",
+      number: 42.5,
+      boolean: false,
+      nullValue: null,
+      array: ["a", 1, true],
+      object: { nested: "value" },
+      emptyArray: [],
+      emptyObject: {},
+    };
+    const env = makeEnv(Schema, input);
+    const target = join(tempDir, "round-trip.env");
+    const config = makeConfig(env, {
+      file: "round-trip.env",
+      dirs: ["."],
+      keys: [
+        ".quote",
+        ".backslash",
+        ".multiline",
+        ".empty",
+        ".significant",
+        ".number",
+        ".boolean",
+        ".nullValue",
+        ".array",
+        ".object",
+        ".emptyArray",
+        ".emptyObject",
+      ],
+    });
+
+    await generateEnv(
+      false,
+      "round-trip",
+      config,
+      "",
+      join(tempDir, "round-trip.env.ts"),
+      tempDir,
+    );
+
+    const loaded = await loadWithBun(target, [
+      "QUOTE",
+      "BACKSLASH",
+      "MULTILINE",
+      "EMPTY",
+      "SIGNIFICANT",
+      "NUMBER",
+      "BOOLEAN",
+      "NULLVALUE",
+      "ARRAY",
+      "OBJECT_NESTED",
+      "EMPTYARRAY",
+      "EMPTYOBJECT",
+    ]);
+    expect(loaded).toEqual({
+      QUOTE: input.quote,
+      BACKSLASH: input.backslash,
+      MULTILINE: input.multiline,
+      EMPTY: "",
+      SIGNIFICANT: input.significant,
+      NUMBER: String(input.number),
+      BOOLEAN: String(input.boolean),
+      NULLVALUE: "null",
+      ARRAY: JSON.stringify(input.array),
+      OBJECT_NESTED: "value",
+      EMPTYARRAY: "[]",
+      EMPTYOBJECT: "{}",
+    });
+  });
+
+  test("selected nested paths are flattened, uppercased, and prefixed once", async () => {
+    const Schema = type({
+      database: { credentials: { password: "string", user: "string" } },
+    });
+    const env = makeEnv(Schema, {
+      database: { credentials: { password: "secret", user: "ignored" } },
+    });
+    const target = join(tempDir, "selected.env");
+    const config = makeConfig(env, {
+      file: "selected.env",
+      dirs: ["."],
+      keys: [".database.credentials.password"],
+      prefix: "APP",
+    });
+
+    await generateEnv(
+      false,
+      "selected",
+      config,
+      "",
+      join(tempDir, "selected.env.ts"),
+      tempDir,
+    );
+
+    expect(
+      await loadWithBun(target, [
+        "APP_DATABASE_CREDENTIALS_PASSWORD",
+        "APP_APP_DATABASE_CREDENTIALS_PASSWORD",
+        "APP_DATABASE_CREDENTIALS_USER",
+      ]),
+    ).toEqual({
+      APP_DATABASE_CREDENTIALS_PASSWORD: "secret",
+      APP_APP_DATABASE_CREDENTIALS_PASSWORD: null,
+      APP_DATABASE_CREDENTIALS_USER: null,
+    });
+  });
+
+  test("comments are safe and suppression does not change loaded values", async () => {
+    const Schema = type({
+      value: type("string").describe(
+        "description\rDESCRIPTION_INJECTED=bad\u0000",
+      ),
+    });
+    const env = makeEnv(Schema, { value: "safe" });
+
+    for (const noComments of [false, true]) {
+      const target = join(tempDir, `comments-${noComments}.env`);
+      const config = makeConfig(env, {
+        file: `comments-${noComments}.env`,
+        dirs: ["."],
+        keys: [".value"],
+        header: "header\u2028HEADER_INJECTED=bad\u0000",
+      });
+
+      await generateEnv(
+        false,
+        "comments",
+        config,
+        "",
+        join(tempDir, "comments.env.ts"),
+        tempDir,
+        undefined,
+        noComments,
+      );
+
+      expect(
+        await loadWithBun(target, [
+          "VALUE",
+          "DESCRIPTION_INJECTED",
+          "HEADER_INJECTED",
+        ]),
+      ).toEqual({
+        VALUE: "safe",
+        DESCRIPTION_INJECTED: null,
+        HEADER_INJECTED: null,
+      });
+      const generated = await readFile(target, "utf8");
+      expect(generated.includes("#")).toBe(!noComments);
+    }
   });
 });

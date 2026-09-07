@@ -2,32 +2,67 @@ type YamlMeta = {
   description: string;
 };
 
+function quoteYamlString(value: string): string {
+  const jsonString = JSON.stringify(value);
+  return Array.from(jsonString, (character) => {
+    const code = character.charCodeAt(0);
+    const needsEscape =
+      (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029;
+    return needsEscape ? `\\u${code.toString(16).padStart(4, "0")}` : character;
+  }).join("");
+}
+
 /**
- * Converts a scalar value to a YAML string
+ * Converts a scalar value to a YAML string.
  * @param value - The value to convert
- * @returns The YAML string representation or null if not a scalar
+ * @returns The YAML string representation or null for non-scalar collections
  */
 export function yamlScalarToString(value: unknown): string | null {
   if (value === null || value === undefined) return "null";
-  const typeOfValue = typeof value;
-  if (typeOfValue === "string") return `"${value}"`;
-  if (typeOfValue === "number" || typeOfValue === "boolean")
+  if (typeof value === "string") return quoteYamlString(value);
+  if (typeof value === "number") {
+    if (Number.isNaN(value)) return ".nan";
+    if (value === Number.POSITIVE_INFINITY) return ".inf";
+    if (value === Number.NEGATIVE_INFINITY) return "-.inf";
+    if (Object.is(value, -0)) return "-0.0";
     return String(value);
-  if (value instanceof Date) return `"${value.toISOString()}"`;
+  }
+  if (typeof value === "boolean") return String(value);
+  if (value instanceof Date) return quoteYamlString(value.toISOString());
   if (Array.isArray(value) && value.length === 0) return "[]";
-  if (typeOfValue === "object" && Object.keys(value).length === 0) return "{}";
+  if (typeof value === "object" && Object.keys(value).length === 0) return "{}";
   return null;
 }
 
-function isNotScalar(value: unknown): boolean {
-  return value !== null && typeof value === "object";
+function quoteYamlKey(key: string): string {
+  const isPlainKey = /^[A-Za-z_][A-Za-z0-9_-]*$/.test(key);
+  const isImplicitValue =
+    /^(?:null|true|false|yes|no|on|off|y|n|\.nan|[-+]?\.inf)$/i.test(key);
+  return isPlainKey && !isImplicitValue ? key : quoteYamlString(key);
 }
 
-function quoteYamlKey(key: string): string {
-  if (key.match(/^[a-zA-Z_][a-zA-Z0-9_]*$/)) {
-    return key;
-  }
-  return `"${key}"`;
+function escapeCommentControlCharacters(value: string): string {
+  return Array.from(value, (character) => {
+    const code = character.charCodeAt(0);
+    const isDisallowedControl =
+      code <= 0x08 ||
+      code === 0x0b ||
+      code === 0x0c ||
+      (code >= 0x0e && code <= 0x1f) ||
+      (code >= 0x7f && code <= 0x9f);
+    return isDisallowedControl
+      ? `\\u${code.toString(16).padStart(4, "0")}`
+      : character;
+  }).join("");
+}
+
+function formatYamlComment(
+  description: string,
+  currentIndent: string,
+): string[] {
+  return description
+    .split(/\r\n|[\n\r\u2028\u2029]/)
+    .map((line) => `${currentIndent}# ${escapeCommentControlCharacters(line)}`);
 }
 
 function convertYamlArray(
@@ -39,7 +74,14 @@ function convertYamlArray(
 ): string[] {
   const lines: string[] = [];
   const childIndent = currentIndent + indent;
+
   for (const item of array) {
+    const scalar = yamlScalarToString(item);
+    if (scalar !== null) {
+      lines.push(`${currentIndent}- ${scalar}`);
+      continue;
+    }
+
     const itemLines = convertYamlValue(
       item,
       childIndent,
@@ -47,10 +89,12 @@ function convertYamlArray(
       descriptions,
       parentPath,
     );
-    const firstLine = `${currentIndent}- ${itemLines[0].substring(childIndent.length)}`;
-    lines.push(firstLine);
+    lines.push(
+      `${currentIndent}- ${itemLines[0].substring(childIndent.length)}`,
+    );
     lines.push(...itemLines.slice(1));
   }
+
   return lines;
 }
 
@@ -63,30 +107,26 @@ function convertYamlObject(
 ): string[] {
   const lines: string[] = [];
   const childIndent = currentIndent + indent;
-  const entries = Object.entries(obj);
-  for (const [key, value] of entries) {
+
+  for (const [key, value] of Object.entries(obj)) {
     const fullPath = parentPath ? `${parentPath}.${key}` : key;
     const { description } = descriptions?.[fullPath] ?? {};
     if (description) {
-      lines.push(`${currentIndent}# ${description}`);
+      lines.push(...formatYamlComment(description, currentIndent));
     }
 
-    const valueLines = convertYamlValue(
-      value,
-      childIndent,
-      indent,
-      descriptions,
-      fullPath,
-    );
-    if (isNotScalar(value)) {
-      lines.push(`${currentIndent}${quoteYamlKey(key)}:`);
-      lines.push(...valueLines);
+    const scalar = yamlScalarToString(value);
+    if (scalar !== null) {
+      lines.push(`${currentIndent}${quoteYamlKey(key)}: ${scalar}`);
       continue;
     }
-    const firstValueLine = valueLines[0].substring(childIndent.length);
-    lines.push(`${currentIndent}${quoteYamlKey(key)}: ${firstValueLine}`);
-    lines.push(...valueLines.slice(1));
+
+    lines.push(`${currentIndent}${quoteYamlKey(key)}:`);
+    lines.push(
+      ...convertYamlValue(value, childIndent, indent, descriptions, fullPath),
+    );
   }
+
   return lines;
 }
 
@@ -98,9 +138,7 @@ function convertYamlValue(
   parentPath = "",
 ): string[] {
   const scalar = yamlScalarToString(value);
-  if (scalar !== null) {
-    return [currentIndent + scalar];
-  }
+  if (scalar !== null) return [currentIndent + scalar];
 
   if (Array.isArray(value)) {
     return convertYamlArray(
@@ -112,10 +150,9 @@ function convertYamlValue(
     );
   }
 
-  if (typeof value === "object") {
+  if (typeof value === "object" && value !== null) {
     return convertYamlObject(
-      // biome-ignore lint/style/noNonNullAssertion: value is not null
-      value!,
+      value,
       currentIndent,
       indent,
       descriptions,
@@ -127,7 +164,7 @@ function convertYamlValue(
 }
 
 /**
- * Serializes an object to a YAML string
+ * Serializes an object to YAML.
  * @param obj - The object to serialize
  * @param currentIndent - The current indentation string
  * @returns The serialized YAML string
@@ -137,6 +174,5 @@ export function serializeYamlObject(
   currentIndent = "",
   descriptions?: Record<string, YamlMeta>,
 ): string {
-  const lines = convertYamlValue(obj, currentIndent, "  ", descriptions);
-  return lines.join("\n");
+  return convertYamlValue(obj, currentIndent, "  ", descriptions).join("\n");
 }

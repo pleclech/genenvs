@@ -1,0 +1,145 @@
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+type CommandResult = {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+};
+
+async function run(command: string[], cwd: string): Promise<CommandResult> {
+  const subprocess = Bun.spawn(command, {
+    cwd,
+    env: process.env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(subprocess.stdout).text(),
+    new Response(subprocess.stderr).text(),
+    subprocess.exited,
+  ]);
+  return { exitCode, stdout, stderr };
+}
+
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+async function runChecked(command: string[], cwd: string): Promise<string> {
+  const result = await run(command, cwd);
+  assert(
+    result.exitCode === 0,
+    `Command failed (${command.join(" ")}):\n${result.stdout}\n${result.stderr}`,
+  );
+  return result.stdout;
+}
+
+const packageDir = path.resolve(import.meta.dir, "..");
+const temporaryDir = await mkdtemp(path.join(tmpdir(), "genenvs-artifact-"));
+const archive = (
+  await runChecked(
+    [
+      process.execPath,
+      "pm",
+      "pack",
+      "--destination",
+      temporaryDir,
+      "--ignore-scripts",
+      "--quiet",
+    ],
+    packageDir,
+  )
+).trim();
+await runChecked(["tar", "-xzf", archive, "-C", temporaryDir], packageDir);
+
+const packedPackage = path.join(temporaryDir, "package");
+const packedFiles = await readdir(packedPackage, { recursive: true });
+for (const expected of [
+  "package.json",
+  "README.md",
+  "LICENSE",
+  "dist/index.js",
+  "dist/index.d.ts",
+]) {
+  assert(
+    packedFiles.includes(expected),
+    `Packed artifact is missing ${expected}`,
+  );
+}
+assert(
+  !packedFiles.some(
+    (file) => file.includes(".test.") || file.startsWith("src/"),
+  ),
+  "Packed artifact contains source tests",
+);
+
+const manifest = JSON.parse(
+  await readFile(path.join(packedPackage, "package.json"), "utf8"),
+) as {
+  name?: string;
+  main?: string;
+  types?: string;
+  bin?: { genenvs?: string };
+};
+assert(manifest.name === "@atoc/genenvs", "Packed package has the wrong name");
+assert(
+  manifest.main === "./dist/index.js",
+  "Packed package has the wrong entry",
+);
+assert(
+  manifest.types === "./dist/index.d.ts",
+  "Packed package has the wrong types entry",
+);
+assert(
+  manifest.bin?.genenvs === "./dist/index.js",
+  "Packed package has the wrong CLI entry",
+);
+
+const packedCli = path.join(packedPackage, "dist/index.js");
+const cliStat = await stat(packedCli);
+assert((cliStat.mode & 0o111) !== 0, "Packed CLI is not executable");
+const help = await run([packedCli, "help"], temporaryDir);
+assert(help.exitCode === 0, `Packed CLI failed:\n${help.stderr}`);
+assert(help.stdout.includes("genenvs [command]"), "Packed CLI help is invalid");
+
+const consumerDir = path.join(temporaryDir, "consumer");
+const installedPackage = path.join(consumerDir, "node_modules/@atoc/genenvs");
+await mkdir(path.dirname(installedPackage), { recursive: true });
+await symlink(packedPackage, installedPackage, "dir");
+await writeFile(
+  path.join(consumerDir, "smoke.ts"),
+  `
+import { generateEnv, makeConfig, makeEnv, type } from "@atoc/genenvs";
+
+const Schema = type({ value: "string" });
+const env = makeEnv(Schema, { value: "consumer" });
+const config = makeConfig(env, {
+  file: "config.yaml",
+  dirs: ["."],
+  keys: [".value"],
+});
+let output = "";
+await generateEnv(true, "consumer", config, "", import.meta.path, ".", {
+  write(chunk) {
+    output += chunk;
+    return true;
+  },
+}, true);
+if (Bun.YAML.parse(output).value !== "consumer") {
+  throw new Error("consumer generation failed");
+}
+`,
+);
+await runChecked([process.execPath, "smoke.ts"], consumerDir);
+
+console.log(`Verified packed artifact (${packedFiles.length} entries)`);

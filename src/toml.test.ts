@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateEnv, makeConfig, makeEnv, type } from "./index";
@@ -49,22 +49,20 @@ describe("TOML Serialization", () => {
       string: "string",
       number: "number",
       boolean: "boolean",
-      nullValue: "null",
     });
 
     const input = {
       string: "hello",
       number: 42,
       boolean: true,
-      nullValue: null,
     };
 
     const env = makeEnv(Schema, input);
 
     const config = makeConfig(env, {
       file: "basic-types.toml",
-      dirs: [tempDir],
-      keys: [".string", ".number", ".boolean", ".nullValue"],
+      dirs: ["."],
+      keys: [".string", ".number", ".boolean"],
     });
 
     await generateEnv(
@@ -82,10 +80,10 @@ describe("TOML Serialization", () => {
             string = "hello"
             number = 42
             boolean = true
-            nullValue = null
         `);
 
     expect(output).toBe(expected);
+    expect(Bun.TOML.parse(writer.toString())).toEqual(input);
   });
 
   test("Arrays - Should handle different types of arrays", async () => {
@@ -107,7 +105,7 @@ describe("TOML Serialization", () => {
 
     const config = makeConfig(env, {
       file: "arrays.toml",
-      dirs: [tempDir],
+      dirs: ["."],
       keys: [".numbers", ".strings", ".mixed", ".empty"],
     });
 
@@ -130,6 +128,7 @@ describe("TOML Serialization", () => {
         `);
 
     expect(output).toBe(expected);
+    expect(Bun.TOML.parse(writer.toString())).toEqual(input);
   });
 
   test("Nested Objects - Should handle nested structures", async () => {
@@ -159,7 +158,7 @@ describe("TOML Serialization", () => {
 
     const config = makeConfig(env, {
       file: "nested.toml",
-      dirs: [tempDir],
+      dirs: ["."],
       keys: [".database"],
     });
 
@@ -184,6 +183,7 @@ describe("TOML Serialization", () => {
         `);
 
     expect(output).toBe(expected);
+    expect(Bun.TOML.parse(writer.toString())).toEqual(input);
   });
 
   test("Array of Objects - Should format arrays containing objects", async () => {
@@ -202,7 +202,7 @@ describe("TOML Serialization", () => {
 
     const config = makeConfig(env, {
       file: "array-objects.toml",
-      dirs: [tempDir],
+      dirs: ["."],
       keys: [".servers"],
     });
 
@@ -218,10 +218,11 @@ describe("TOML Serialization", () => {
 
     const output = normalizeToml(writer.getContentAfterHeader());
     const expected = normalizeToml(`
-            servers = [{ host: "server1", port: 8080 }, { host: "server2", port: 8081 }]
+            servers = [{ host = "server1", port = 8080 }, { host = "server2", port = 8081 }]
         `);
 
     expect(output).toBe(expected);
+    expect(Bun.TOML.parse(writer.toString())).toEqual(input);
   });
 
   test("Mixed Format - Complex nested structures with arrays", async () => {
@@ -262,7 +263,7 @@ describe("TOML Serialization", () => {
 
     const config = makeConfig(env, {
       file: "mixed.toml",
-      dirs: [tempDir],
+      dirs: ["."],
       keys: [".app"],
     });
 
@@ -283,12 +284,133 @@ describe("TOML Serialization", () => {
             version = "1.0.0"
             features = ["auth", "api", "logs"]
             [app.database]
-            hosts = [{ host: "primary", port: 5432 }, { host: "replica", port: 5433 }]
+            hosts = [{ host = "primary", port = 5432 }, { host = "replica", port = 5433 }]
             [app.database.settings]
             timeout = 1000
             retries = 3
         `);
 
     expect(output).toBe(expected);
+    expect(Bun.TOML.parse(writer.toString())).toEqual(input);
   });
+
+  test("round-trips escaped strings, quoted keys, dates, and nested selections", async () => {
+    const date = new Date("2025-02-03T04:05:06.789Z");
+    const Schema = type({
+      config: {
+        "space key": "string",
+        'quote"key': "string",
+        date: "Date",
+        servers: "object[]",
+        "table.with.dot": {
+          selected: "string",
+          omitted: "string",
+        },
+      },
+      nested: {
+        child: {
+          selected: "string",
+          omitted: "string",
+        },
+      },
+    });
+    const input = {
+      config: {
+        "space key": 'quote " slash \\ newline\n tab\t delete:\u007f',
+        'quote"key': "quoted",
+        date,
+        servers: [{ "host name": "primary", port: 5432 }],
+        "table.with.dot": { selected: "kept", omitted: "included" },
+      },
+      nested: { child: { selected: "kept", omitted: "not exported" } },
+    };
+    const env = makeEnv(Schema, input);
+    const config = makeConfig(env, {
+      file: "round-trip.toml",
+      dirs: ["."],
+      keys: [".config", ".nested.child.selected"],
+    });
+
+    await generateEnv(
+      true,
+      "round-trip",
+      config,
+      "",
+      join(tempDir, "round-trip.env.ts"),
+      tempDir,
+      writer,
+    );
+
+    const parsed = Bun.TOML.parse(writer.toString()) as {
+      config: typeof input.config & { date: { toString(): string } };
+      nested: { child: { selected: string } };
+    };
+    expect(parsed.config["space key"]).toBe(input.config["space key"]);
+    expect(parsed.config['quote"key']).toBe("quoted");
+    expect(parsed.config.date.toString()).toBe(date.toISOString());
+    expect(parsed.config.servers).toEqual(input.config.servers);
+    expect(parsed.config["table.with.dot"]).toEqual(
+      input.config["table.with.dot"],
+    );
+    expect(parsed.nested).toEqual({ child: { selected: "kept" } });
+  });
+
+  test("headers and descriptions remain valid TOML comments", async () => {
+    const Schema = type({
+      value: type("string").describe("description\rextra = false\u0000"),
+    });
+    const env = makeEnv(Schema, { value: "safe" });
+    const config = makeConfig(env, {
+      file: "comments.toml",
+      dirs: ["."],
+      keys: [".value"],
+      header: "header\u2028injected = true\u0000",
+    });
+
+    await generateEnv(
+      true,
+      "comments",
+      config,
+      "",
+      join(tempDir, "comments.env.ts"),
+      tempDir,
+      writer,
+    );
+
+    expect(Bun.TOML.parse(writer.toString())).toEqual({ value: "safe" });
+  });
+
+  test.each([null, undefined])(
+    "rejects the nullish value %p before touching the target",
+    async (value) => {
+      const Schema = type({ value: "unknown" });
+      const env = makeEnv(Schema, { value });
+      const config = makeConfig(env, {
+        file: "nullish.toml",
+        dirs: ["."],
+        keys: [".value"],
+      });
+      const target = join(tempDir, "nullish.toml");
+      const generateNullish = () =>
+        generateEnv(
+          false,
+          "nullish",
+          config,
+          "",
+          join(tempDir, "nullish.env.ts"),
+          tempDir,
+        );
+
+      await expect(generateNullish()).rejects.toThrow(
+        /value.*(?:null|undefined)/i,
+      );
+      expect(await Bun.file(target).exists()).toBe(false);
+
+      await writeFile(target, "keep me");
+      await expect(generateNullish()).rejects.toThrow(
+        /value.*(?:null|undefined)/i,
+      );
+      expect(await readFile(target, "utf8")).toBe("keep me");
+    },
+  );
 });
