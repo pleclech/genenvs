@@ -80,7 +80,7 @@ function serializeTomlValue(value: unknown, path: string[]): string {
         `Unsupported TOML value at ${path.join(".")}: invalid Date`,
       );
     }
-    return value.toISOString();
+    return quoteTomlString(value.toISOString());
   }
   if (Array.isArray(value)) return serializeTomlArray(value, path);
   if (typeof value === "object") {

@@ -341,13 +341,15 @@ describe("TOML Serialization", () => {
       writer,
     );
 
+    expect(writer.toString()).toContain(`date = "${date.toISOString()}"`);
+
     const parsed = Bun.TOML.parse(writer.toString()) as {
-      config: typeof input.config & { date: { toString(): string } };
+      config: Omit<typeof input.config, "date"> & { date: string };
       nested: { child: { selected: string } };
     };
     expect(parsed.config["space key"]).toBe(input.config["space key"]);
     expect(parsed.config['quote"key']).toBe("quoted");
-    expect(parsed.config.date.toString()).toBe(date.toISOString());
+    expect(parsed.config.date).toBe(date.toISOString());
     expect(parsed.config.servers).toEqual(input.config.servers);
     expect(parsed.config["table.with.dot"]).toEqual(
       input.config["table.with.dot"],
