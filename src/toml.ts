@@ -19,7 +19,9 @@ type TomlSection = {
 };
 
 function quoteTomlString(value: string): string {
-  return JSON.stringify(value).replace(/\u007f/g, "\\u007F");
+  return JSON.stringify(value)
+    .replace(/\\t/g, "\\u0009")
+    .replace(/\u007f/g, "\\u007F");
 }
 
 function formatTomlKey(key: string): string {

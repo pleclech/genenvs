@@ -342,6 +342,7 @@ describe("TOML Serialization", () => {
     );
 
     expect(writer.toString()).toContain(`date = "${date.toISOString()}"`);
+    expect(writer.toString()).toContain("tab\\u0009 delete");
 
     const parsed = Bun.TOML.parse(writer.toString()) as {
       config: Omit<typeof input.config, "date"> & { date: string };
