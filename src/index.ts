@@ -449,7 +449,7 @@ type Field = {
   value?: {
     required?: Field[];
     optional?: Field[];
-    meta?: string;
+    meta?: string | { description?: string; secret?: boolean };
   };
 };
 
@@ -495,6 +495,8 @@ export type RenderedEnvFile = Readonly<{
   content: string;
 }>;
 
+export type SecretRenderPolicy = "error" | "redact" | "include";
+
 export type RenderEnvOptions = Readonly<{
   /** Time included in generated file headers. Pass a fixed value for deterministic output. */
   generatedAt: Date;
@@ -510,7 +512,59 @@ export type RenderEnvOptions = Readonly<{
   projects?: readonly string[];
   /** Place every output directly in the output root. */
   flat?: boolean;
+  /** How selected fields marked with `secret: true` are rendered. */
+  secrets?: SecretRenderPolicy;
 }>;
+
+function pathStartsWith(
+  pathSegments: readonly string[],
+  prefix: readonly string[],
+): boolean {
+  return (
+    prefix.length <= pathSegments.length &&
+    prefix.every((segment, index) => pathSegments[index] === segment)
+  );
+}
+
+function redactSecretValue(
+  value: unknown,
+  currentPath: readonly string[],
+  secretPaths: readonly { segments: readonly string[] }[],
+): unknown {
+  if (
+    secretPaths.some(({ segments }) => pathStartsWith(currentPath, segments))
+  ) {
+    return "[REDACTED]";
+  }
+
+  const descendantSecrets = secretPaths.filter(({ segments }) =>
+    pathStartsWith(segments, currentPath),
+  );
+  if (
+    descendantSecrets.length === 0 ||
+    value === null ||
+    typeof value !== "object" ||
+    value instanceof Date
+  ) {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      redactSecretValue(item, currentPath, descendantSecrets),
+    );
+  }
+
+  const redacted = Object.create(null) as Record<string, unknown>;
+  for (const [key, childValue] of Object.entries(value)) {
+    redacted[key] = redactSecretValue(
+      childValue,
+      [...currentPath, key],
+      descendantSecrets,
+    );
+  }
+  return redacted;
+}
 
 /**
  * Renders environment configuration into memory without writing files.
@@ -526,14 +580,24 @@ export function renderEnv<T extends ExportEnvSchema>(
     noEnvComments = false,
     outputRoot: baseDir,
     projects: _projects,
+    secrets = "error",
     sourceModulePath: modFIlename,
   } = options;
+  if (!(["error", "redact", "include"] as const).includes(secrets)) {
+    throw new Error(`invalid secret rendering policy <${secrets}>`);
+  }
   const isProjectsFiltered = _projects && _projects.length > 0;
   const projects = new Set(_projects ?? []);
   const outputRoot = path.resolve(baseDir);
   const sourceModulePath = modFIlename ? path.resolve(modFIlename) : undefined;
   const plannedFiles = new Map<string, string[]>();
   const descriptions = getSchemaDescriptions(_config.env.$schema);
+  const secretPaths = Object.entries(descriptions)
+    .filter(([, metadata]) => metadata.secret)
+    .map(([secretPath]) => ({
+      path: secretPath,
+      segments: secretPath.split("."),
+    }));
 
   const filteredConfig = _config.paths.filter((config) => {
     if (isProjectsFiltered && !projects.has(config.project ?? "default")) {
@@ -663,7 +727,21 @@ export function renderEnv<T extends ExportEnvSchema>(
             `unsafe path segment <${unsafePathSegment}> in export key <${key}>`,
           );
         }
-        const value = getValueFromPath(_config.env, [...cleanPaths]);
+        const selectedSecret = secretPaths.find(
+          ({ segments }) =>
+            pathStartsWith(cleanPaths, segments) ||
+            pathStartsWith(segments, cleanPaths),
+        );
+        if (selectedSecret && secrets === "error") {
+          throw new Error(
+            `secret field <${selectedSecret.path}> requires an explicit rendering policy`,
+          );
+        }
+        const selectedValue = getValueFromPath(_config.env, [...cleanPaths]);
+        const value =
+          selectedSecret && secrets === "redact"
+            ? redactSecretValue(selectedValue, cleanPaths, secretPaths)
+            : selectedValue;
         switch (fileType) {
           case "JS":
           case "TS":
@@ -785,6 +863,7 @@ export async function generateEnv<T extends ExportEnvSchema>(
   noEnvComments = false,
   projects?: string[],
   flat = false,
+  allowPlaintextSecrets = false,
 ) {
   const outputRoot = path.resolve(baseDir);
   let sourceModulePath: string | undefined;
@@ -801,6 +880,7 @@ export async function generateEnv<T extends ExportEnvSchema>(
     noEnvComments,
     outputRoot,
     projects,
+    secrets: dryRun ? "redact" : allowPlaintextSecrets ? "include" : "error",
     sourceModulePath,
   });
 
@@ -943,6 +1023,7 @@ export async function generateEnvByName(
   noEnvComments: boolean,
   projects?: string[],
   flat = false,
+  allowPlaintextSecrets = false,
 ) {
   const { config, modulePath } = await loadEnvironmentConfig(envName);
 
@@ -957,10 +1038,12 @@ export async function generateEnvByName(
     noEnvComments,
     projects,
     flat,
+    allowPlaintextSecrets,
   );
 }
 
 type CliOptions = {
+  allowPlaintextSecrets: boolean;
   dryRun: boolean;
   cwd: string;
   noEnvComments: boolean;
@@ -1010,6 +1093,7 @@ async function checkEnvironments(
         generatedAt: new Date(0),
         outputRoot: baseDir,
         projects,
+        secrets: "include",
         sourceModulePath: loaded.modulePath,
       });
       for (const renderedFile of renderedFiles) {
@@ -1105,6 +1189,8 @@ Commands:
 
 Options:
   --dry-run             Show what would be generated without writing files
+  --allow-plaintext-secrets
+                        Permit secret fields in generated files
   --cwd <path>          Change the working directory (default: current directory)
   --no-env-comments     Generate .env files without comments or headers
   --project <name>      Project name to filter environment files
@@ -1116,6 +1202,7 @@ Examples:
   genenvs generate local                Generate local environment config
   genenvs check                         Validate every environment
   genenvs generate prod --dry-run       Preview prod environment config
+  genenvs generate prod --allow-plaintext-secrets  Write marked secrets
   genenvs generate local --cwd ./project Generate from specific directory
   genenvs generate local --rebase ./output  Generate files in output directory
   genenvs generate local --rebase ./out --flat  Generate all files in ./out directory
@@ -1124,6 +1211,7 @@ Examples:
 
 function parseCliArgs(args: string[]): CliCommand {
   const options: CliOptions = {
+    allowPlaintextSecrets: false,
     dryRun: false,
     cwd: process.cwd(),
     noEnvComments: false,
@@ -1138,6 +1226,9 @@ function parseCliArgs(args: string[]): CliCommand {
     switch (arg) {
       case "--dry-run":
         options.dryRun = true;
+        break;
+      case "--allow-plaintext-secrets":
+        options.allowPlaintextSecrets = true;
         break;
       case "--cwd":
         i++;
@@ -1526,6 +1617,7 @@ async function runCli() {
             command.options.noEnvComments,
             command.options.projects,
             command.options.flat,
+            command.options.allowPlaintextSecrets,
           );
         }
         break;

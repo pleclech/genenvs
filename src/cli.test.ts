@@ -168,6 +168,70 @@ export const config = makeConfig(makeEnv(Schema, { value: "private-value" }), {
     expect(result.stderr).not.toContain("private-value");
   });
 
+  test("secret fields are redacted in previews and require plaintext opt-in", async () => {
+    const projectDir = await mkdtemp(
+      path.join(tmpdir(), "genenvs-secret-cli-"),
+    );
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "prod.env.ts"),
+      `
+import { makeConfig, makeEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({
+  publicValue: "string",
+  token: type("string").configure({ secret: true }),
+});
+export const config = makeConfig(
+  makeEnv(Schema, { publicValue: "visible", token: "private-value" }),
+  { file: "config.env", dirs: ["."], keys: [".publicValue", ".token"] },
+);
+`,
+    );
+
+    const checked = await runCli(["check", "--cwd", projectDir]);
+    expect(checked.exitCode).toBe(0);
+    expect(checked.stdout).not.toContain("private-value");
+    expect(checked.stderr).not.toContain("private-value");
+
+    const preview = await runCli([
+      "generate",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--dry-run",
+      "--no-env-comments",
+    ]);
+    expect(preview.exitCode).toBe(0);
+    expect(preview.stdout).toContain('TOKEN="[REDACTED]"');
+    expect(preview.stdout).not.toContain("private-value");
+
+    const blocked = await runCli([
+      "generate",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--no-env-comments",
+    ]);
+    expect(blocked.exitCode).not.toBe(0);
+    expect(blocked.stderr).toContain("secret field <token>");
+    expect(await Bun.file(path.join(projectDir, "config.env")).exists()).toBe(
+      false,
+    );
+
+    const allowed = await runCli([
+      "generate",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--allow-plaintext-secrets",
+      "--no-env-comments",
+    ]);
+    expect(allowed.exitCode).toBe(0);
+    expect(await readFile(path.join(projectDir, "config.env"), "utf8")).toBe(
+      'PUBLICVALUE="visible"\nTOKEN="private-value"\n',
+    );
+  }, 15_000);
+
   test("help, list, and initialization work", async () => {
     const help = await runCli(["help"]);
     expect(help.exitCode).toBe(0);

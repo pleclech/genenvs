@@ -112,6 +112,10 @@ const help = await run([packedCli, "help"], temporaryDir);
 assert(help.exitCode === 0, `Packed CLI failed:\n${help.stderr}`);
 assert(help.stdout.includes("genenvs [command]"), "Packed CLI help is invalid");
 assert(help.stdout.includes("check"), "Packed CLI check command is missing");
+assert(
+  help.stdout.includes("--allow-plaintext-secrets"),
+  "Packed CLI secret option is missing",
+);
 
 const consumerDir = path.join(temporaryDir, "consumer");
 const installedPackage = path.join(consumerDir, "node_modules/@atoc/genenvs");
@@ -133,6 +137,7 @@ const rendered = renderEnv(config, {
   generatedAt: new Date("2026-01-02T03:04:05.000Z"),
   noEnvComments: true,
   outputRoot: ".",
+  secrets: "redact",
 });
 if (rendered.length !== 1 || Bun.YAML.parse(rendered[0].content).value !== "consumer") {
   throw new Error("consumer rendering failed");

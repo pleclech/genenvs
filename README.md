@@ -39,6 +39,7 @@ A type-safe environment configuration generator built specifically for [Bun.js](
 - 🎯 **Selective Export**: Export only the configuration parts you need
 - 🏗️ **Extensible**: Easy to extend and override configurations for different environments
 - 📝 **Documentation Support**: Add descriptions to your configuration that get preserved in generated files
+- 🕵️ **Secret-Aware Output**: Reject, redact, or explicitly include fields marked as secret
 
 These utilities help ensure type safety when:
 - Creating partial configurations
@@ -158,6 +159,9 @@ const AppSchema = type({
     
     // Arrays
     cors: type("string[]").default(() => ["*"]),
+
+    // Secret metadata controls rendering; it does not encrypt or store values
+    apiToken: type("string").configure({ secret: true }),
 });
 ```
 
@@ -257,6 +261,7 @@ const artifacts = renderEnv(config, {
     generatedAt: new Date(),
     outputRoot: "/virtual/output",
     noEnvComments: true,
+    secrets: "redact",
 });
 
 for (const artifact of artifacts) {
@@ -265,7 +270,9 @@ for (const artifact of artifacts) {
 ```
 
 Rendering performs no filesystem writes. `generatedAt` is explicit so callers
-can pass a fixed date when deterministic output is required.
+can pass a fixed date when deterministic output is required. Secret rendering
+defaults to `"error"`; callers must explicitly select `"redact"` or `"include"`.
+The redaction marker is `[REDACTED]`.
 
 ### Export Options
 
@@ -300,12 +307,14 @@ genenvs generate dev --rebase ./output     # Generate below ./output/.envs
 genenvs generate dev --rebase ./out --flat # Generate directly below ./out
 genenvs generate dev --project api,web     # Generate only specific projects
 genenvs generate dev --no-env-comments     # Generate without .env comments
+genenvs generate prod --allow-plaintext-secrets # Explicitly write marked secrets
 genenvs check --project api,web             # Validate selected projects in every environment
 ```
 
 ### CLI Options
 
 - `--dry-run`: Show what would be generated without writing files
+- `--allow-plaintext-secrets`: Permit fields marked `secret: true` in generated files
 - `--cwd <path>`: Change the working directory (default: current directory)
 - `--rebase <path>`: Output directory for generated files (default: same as input)
 - `--flat`: Generate all files in the root of the output directory (requires --rebase)
@@ -319,6 +328,12 @@ validates its schema, project selection, serializers, output paths, and existing
 destination types. It prints environment names but never rendered values or
 writes generated files. Errors thrown while importing an environment are
 suppressed because module error messages may contain secrets.
+
+Fields marked with `type(...).configure({ secret: true })` are redacted during
+`--dry-run` and rejected during normal generation. Writing them requires
+`--allow-plaintext-secrets`. This metadata is a disclosure policy, not
+encryption or secret storage; keep source values in an external secret system or
+encrypted file.
 
 ### CLI Directory Handling
 
@@ -391,6 +406,12 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
    - Define strict types for all values
    - Use runtime validation
    - Let TypeScript help catch errors
+
+6. **Secrets**
+   - Mark secret schema fields with `configure({ secret: true })`
+   - Review redacted output with `--dry-run`
+   - Use `--allow-plaintext-secrets` only for an explicitly protected destination
+   - Keep encryption keys and source secret values outside the repository
 
 ## Troubleshooting
 

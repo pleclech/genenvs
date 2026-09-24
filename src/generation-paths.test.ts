@@ -30,6 +30,26 @@ function createConfig(
   });
 }
 
+function createSecretConfig(file = "config.yaml") {
+  const SecretSchema = type({
+    database: {
+      username: "string",
+      password: type("string").configure({ secret: true }),
+    },
+  });
+
+  return makeConfig(
+    makeEnv(SecretSchema, {
+      database: { username: "public", password: "private-value" },
+    }),
+    {
+      file,
+      dirs: ["."],
+      keys: [".database"],
+    },
+  );
+}
+
 async function generate(
   baseDir: string,
   config: ReturnType<typeof createConfig>,
@@ -69,6 +89,63 @@ describe("renderEnv", () => {
       },
     ]);
     expect(await Bun.file(target).exists()).toBe(false);
+  });
+
+  test("rejects selected secret fields unless a policy is explicit", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-secret-reject-"));
+
+    expect(() =>
+      renderEnv(createSecretConfig(), {
+        generatedAt: new Date(0),
+        outputRoot,
+      }),
+    ).toThrow(
+      "secret field <database.password> requires an explicit rendering policy",
+    );
+  });
+
+  test("redacts nested secret fields without hiding public siblings", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-secret-redact-"));
+
+    const [artifact] = renderEnv(createSecretConfig(), {
+      generatedAt: new Date(0),
+      noEnvComments: true,
+      outputRoot,
+      secrets: "redact",
+    });
+
+    expect(Bun.YAML.parse(artifact.content)).toEqual({
+      database: { username: "public", password: "[REDACTED]" },
+    });
+    expect(artifact.content).not.toContain("private-value");
+  });
+
+  test("includes secret fields only when explicitly requested", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-secret-include-"));
+
+    const [artifact] = renderEnv(createSecretConfig("config.env"), {
+      generatedAt: new Date(0),
+      noEnvComments: true,
+      outputRoot,
+      secrets: "include",
+    });
+
+    expect(artifact.content).toBe(
+      'DATABASE_USERNAME="public"\nDATABASE_PASSWORD="private-value"\n',
+    );
+  });
+
+  test("rejects unknown secret policies at runtime", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-secret-policy-"));
+
+    expect(() =>
+      renderEnv(createSecretConfig(), {
+        generatedAt: new Date(0),
+        outputRoot,
+        // @ts-expect-error JavaScript callers can still pass unknown values.
+        secrets: "unknown",
+      }),
+    ).toThrow("invalid secret rendering policy <unknown>");
   });
 });
 
