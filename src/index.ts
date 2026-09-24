@@ -493,7 +493,11 @@ export function getSchemaDescriptions(schema: {
 export type RenderedEnvFile = Readonly<{
   path: string;
   content: string;
+  project: string;
+  format: RenderedEnvFormat;
 }>;
+
+export type RenderedEnvFormat = "env" | "js" | "ts" | "yaml" | "toml";
 
 export type SecretRenderPolicy = "error" | "redact" | "include";
 
@@ -590,7 +594,14 @@ export function renderEnv<T extends ExportEnvSchema>(
   const projects = new Set(_projects ?? []);
   const outputRoot = path.resolve(baseDir);
   const sourceModulePath = modFIlename ? path.resolve(modFIlename) : undefined;
-  const plannedFiles = new Map<string, string[]>();
+  const plannedFiles = new Map<
+    string,
+    {
+      chunks: string[];
+      format: RenderedEnvFormat;
+      project: string;
+    }
+  >();
   const descriptions = getSchemaDescriptions(_config.env.$schema);
   const secretPaths = Object.entries(descriptions)
     .filter(([, metadata]) => metadata.secret)
@@ -690,7 +701,11 @@ export function renderEnv<T extends ExportEnvSchema>(
       }
 
       const output: string[] = [];
-      plannedFiles.set(absPath, output);
+      plannedFiles.set(absPath, {
+        chunks: output,
+        format: fileType.toLowerCase() as RenderedEnvFormat,
+        project: config.project ?? "default",
+      });
 
       if (!noEnvComments) {
         let header = `file generated on: ${generatedAt.toISOString()} - do not edit all modification will be lost !\n`;
@@ -843,9 +858,11 @@ export function renderEnv<T extends ExportEnvSchema>(
     }
   }
 
-  return Array.from(plannedFiles, ([filePath, chunks]) => ({
+  return Array.from(plannedFiles, ([filePath, artifact]) => ({
     path: filePath,
-    content: chunks.join(""),
+    content: artifact.chunks.join(""),
+    project: artifact.project,
+    format: artifact.format,
   }));
 }
 
@@ -1062,6 +1079,12 @@ type CliCommand =
   | { name: "help"; description: string; options: CliOptions; args: string[] }
   | { name: "check"; description: string; options: CliOptions; args: string[] }
   | { name: "diff"; description: string; options: CliOptions; args: string[] }
+  | {
+      name: "manifest";
+      description: string;
+      options: CliOptions;
+      args: string[];
+    }
   | { name: "list"; description: string; options: CliOptions; args: string[] }
   | { name: "init"; description: string; options: CliOptions; args: string[] };
 
@@ -1098,6 +1121,49 @@ async function renderEnvironmentForDiff(
         path.relative(baseDir, artifact.path).split(path.sep).join("/"),
         artifact.content,
       ]),
+    );
+  } catch (error) {
+    throw new Error(
+      `${envName}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function printEnvironmentManifest(
+  envName: string,
+  baseDir: string,
+  projects?: readonly string[],
+): Promise<void> {
+  const loaded = await loadEnvironmentForCli(envName, baseDir);
+
+  try {
+    const artifacts = renderEnv(loaded.config, {
+      fileIndent: "  ",
+      generatedAt: new Date(0),
+      noEnvComments: true,
+      outputRoot: baseDir,
+      projects,
+      secrets: "redact",
+      sourceModulePath: loaded.modulePath,
+    })
+      .map((artifact) => ({
+        project: artifact.project,
+        path: path.relative(baseDir, artifact.path).split(path.sep).join("/"),
+        format: artifact.format,
+        content: artifact.content,
+      }))
+      .sort((left, right) => left.path.localeCompare(right.path));
+
+    console.log(
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          environment: envName,
+          artifacts,
+        },
+        null,
+        2,
+      ),
     );
   } catch (error) {
     throw new Error(
@@ -1268,6 +1334,7 @@ Commands:
   generate <env-name>    Generate environment configuration files
   check                  Validate all environment configurations
   diff <left> <right>    Compare two environments with secrets redacted
+  manifest <env-name>    Print a deterministic redacted JSON manifest
   init                   Initialize example environment files
   list                   List available projects
   help                   Show this help message
@@ -1287,6 +1354,7 @@ Examples:
   genenvs generate local                Generate local environment config
   genenvs check                         Validate every environment
   genenvs diff local prod               Compare local and prod safely
+  genenvs manifest prod                 Print redacted artifacts as JSON
   genenvs generate prod --dry-run       Preview prod environment config
   genenvs generate prod --allow-plaintext-secrets  Write marked secrets
   genenvs generate local --cwd ./project Generate from specific directory
@@ -1389,6 +1457,18 @@ function parseCliArgs(args: string[]): CliCommand {
       return {
         name: "diff",
         description: "Compare two environments with secrets redacted",
+        options,
+        args: parsedArgs,
+      };
+    case "manifest":
+      if (parsedArgs.length !== 1) {
+        throw new Error(
+          "manifest command requires exactly one argument: the environment name",
+        );
+      }
+      return {
+        name: "manifest",
+        description: "Print a deterministic redacted JSON manifest",
         options,
         args: parsedArgs,
       };
@@ -1675,11 +1755,13 @@ async function runCli() {
       const targetDir = await validateDirectory(command.options.cwd);
       process.chdir(targetDir);
       command.options.cwd = targetDir;
-      console.log(`Changed working directory to: ${targetDir}`);
+      if (command.name !== "manifest") {
+        console.log(`Changed working directory to: ${targetDir}`);
+      }
     }
 
     // Validate rebase directory if specified
-    if (command.options.rebase) {
+    if (command.name === "generate" && command.options.rebase) {
       // get absolute path
       const rebaseDir = path.resolve(command.options.rebase);
 
@@ -1733,6 +1815,13 @@ async function runCli() {
         ) {
           process.exitCode = 1;
         }
+        break;
+      case "manifest":
+        await printEnvironmentManifest(
+          command.args[0],
+          process.cwd(),
+          command.options.projects,
+        );
         break;
       case "list":
         printProjects(process.cwd());

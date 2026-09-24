@@ -114,6 +114,10 @@ assert(help.stdout.includes("genenvs [command]"), "Packed CLI help is invalid");
 assert(help.stdout.includes("check"), "Packed CLI check command is missing");
 assert(help.stdout.includes("diff"), "Packed CLI diff command is missing");
 assert(
+  help.stdout.includes("manifest"),
+  "Packed CLI manifest command is missing",
+);
+assert(
   help.stdout.includes("--allow-plaintext-secrets"),
   "Packed CLI secret option is missing",
 );
@@ -140,7 +144,12 @@ const rendered = renderEnv(config, {
   outputRoot: ".",
   secrets: "redact",
 });
-if (rendered.length !== 1 || Bun.YAML.parse(rendered[0].content).value !== "consumer") {
+if (
+  rendered.length !== 1 ||
+  rendered[0].project !== "default" ||
+  rendered[0].format !== "yaml" ||
+  Bun.YAML.parse(rendered[0].content).value !== "consumer"
+) {
   throw new Error("consumer rendering failed");
 }
 let output = "";

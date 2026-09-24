@@ -86,6 +86,8 @@ describe("renderEnv", () => {
         content:
           "# file generated on: 2026-01-02T03:04:05.000Z - do not edit all modification will be lost !\n\n" +
           'VALUE="memory"\n',
+        project: "default",
+        format: "env",
       },
     ]);
     expect(await Bun.file(target).exists()).toBe(false);

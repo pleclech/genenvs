@@ -232,6 +232,55 @@ export const config = makeConfig(
     );
   }, 15_000);
 
+  test("manifest emits deterministic redacted artifacts without writing files", async () => {
+    const projectDir = await mkdtemp(
+      path.join(tmpdir(), "genenvs-manifest-cli-"),
+    );
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "prod.env.ts"),
+      `
+import { makeConfig, makeEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({
+  publicValue: "string",
+  token: type("string").configure({ secret: true }),
+});
+export const config = makeConfig(
+  makeEnv(Schema, { publicValue: "visible", token: "private-value" }),
+  { project: "api", file: "config.env", dirs: ["api"], keys: [".publicValue", ".token"] },
+  { project: "web", file: "config.yaml", dirs: ["web"], keys: [".publicValue"] },
+);
+`,
+    );
+
+    const args = ["manifest", "prod", "--cwd", projectDir, "--project", "api"];
+    const first = await runCli(args);
+    const second = await runCli(args);
+
+    expect(first.exitCode).toBe(0);
+    expect(first.stderr).toBe("");
+    expect(first.stdout).toBe(second.stdout);
+    expect(JSON.parse(first.stdout)).toEqual({
+      schemaVersion: 1,
+      environment: "prod",
+      artifacts: [
+        {
+          project: "api",
+          path: "api/config.env",
+          format: "env",
+          content: 'PUBLICVALUE="visible"\nTOKEN="[REDACTED]"\n',
+        },
+      ],
+    });
+    expect(first.stdout).not.toContain("private-value");
+    expect(
+      await Bun.file(path.join(projectDir, "api/config.env")).exists(),
+    ).toBe(false);
+    expect(
+      await Bun.file(path.join(projectDir, "web/config.yaml")).exists(),
+    ).toBe(false);
+  });
+
   test("diff compares selected artifacts without exposing secrets", async () => {
     const projectDir = await mkdtemp(path.join(tmpdir(), "genenvs-diff-cli-"));
     const packageUrl = pathToFileURL(CLI_ENTRY).href;

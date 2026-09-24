@@ -249,7 +249,7 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
 
 - `makeEnv(schema, baseEnv?, overrides?)`: Creates an environment configuration object with type-safe validation
 - `makeConfig(env, options)`: Defines how and where to export configuration files
-- `renderEnv(config, options)`: Validates and renders ordered `{ path, content }` artifacts without writing files
+- `renderEnv(config, options)`: Validates and renders ordered `{ path, content, project, format }` artifacts without writing files
 - `type(definition)`: Defines schema types using arktype syntax (imported from `arktype`)
 - `envVar(name, default?)`: References environment variables with optional defaults
 
@@ -265,7 +265,7 @@ const artifacts = renderEnv(config, {
 });
 
 for (const artifact of artifacts) {
-    console.log(artifact.path, artifact.content);
+    console.log(artifact.project, artifact.format, artifact.path, artifact.content);
 }
 ```
 
@@ -303,6 +303,9 @@ genenvs check
 # Compare two environments with secrets redacted
 genenvs diff local prod
 
+# Print a deterministic, redacted JSON manifest for adapters
+genenvs manifest prod
+
 # Options
 genenvs generate dev --dry-run             # Preview changes
 genenvs generate prod --cwd ./             # Change working directory
@@ -313,6 +316,7 @@ genenvs generate dev --no-env-comments     # Generate without .env comments
 genenvs generate prod --allow-plaintext-secrets # Explicitly write marked secrets
 genenvs check --project api,web             # Validate selected projects in every environment
 genenvs diff local prod --project api       # Compare one project
+genenvs manifest prod --project api         # Export one project as redacted JSON
 ```
 
 ### CLI Options
@@ -344,6 +348,13 @@ path without writing them. Changed artifacts are printed as complete `---` and
 `+++` blocks with secret fields replaced by `[REDACTED]`. It exits with status 0
 when the redacted outputs match and 1 when they differ. Changes confined to
 secret values are intentionally hidden.
+
+`genenvs manifest <env-name>` prints schema-versioned JSON containing the
+environment name and its generated artifacts. Each artifact has a project,
+normalized relative path, format, and redacted content. Artifacts are sorted by
+path, generated comments are omitted, and no files are written, so the output
+can be piped into Docker, Kubernetes, HTTP, or other delivery adapters. The CLI
+manifest never includes plaintext values marked as secrets.
 
 ### CLI Directory Handling
 
