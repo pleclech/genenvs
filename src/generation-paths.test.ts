@@ -4,6 +4,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -142,6 +143,62 @@ describe("renderEnv", () => {
     ]);
   });
 
+  test("enforces secret policies for collection and union schema nodes", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-complex-secret-"));
+    const secret = type("string").configure({ secret: true });
+    const ComplexSecretSchema = type({
+      items: type({ password: secret }).array(),
+      pair: type(["string", secret]),
+      secretsByName: type({ "[string]": secret }),
+      token: secret.or("null"),
+    });
+    const config = makeConfig(
+      makeEnv(ComplexSecretSchema, {
+        items: [{ password: "private-value" }],
+        pair: ["public", "private-pair"],
+        secretsByName: { primary: "private-map" },
+        token: "private-token",
+      }),
+      {
+        file: "config.env",
+        dirs: ["."],
+        keys: [".items", ".pair", ".secretsByName", ".token"],
+      },
+    );
+
+    expect(() =>
+      renderEnv(config, { generatedAt: new Date(0), outputRoot }),
+    ).toThrow(
+      "secret field <items.password> requires an explicit rendering policy",
+    );
+
+    const [redacted] = renderEnv(config, {
+      generatedAt: new Date(0),
+      noEnvComments: true,
+      outputRoot,
+      secrets: "redact",
+    });
+    expect(redacted.content).not.toContain("private-value");
+    expect(redacted.content).not.toContain("private-pair");
+    expect(redacted.content).not.toContain("private-map");
+    expect(redacted.content).not.toContain("private-token");
+    expect(redacted.variables).toHaveLength(4);
+    expect(
+      redacted.variables?.every(
+        (variable) => variable.secret && variable.value === "[REDACTED]",
+      ),
+    ).toBe(true);
+
+    const [included] = renderEnv(config, {
+      generatedAt: new Date(0),
+      noEnvComments: true,
+      outputRoot,
+      secrets: "include",
+    });
+    expect(included.variables).toHaveLength(4);
+    expect(included.variables?.every((variable) => variable.secret)).toBe(true);
+  });
+
   test("rejects unknown secret policies at runtime", async () => {
     const outputRoot = await mkdtemp(joinTmp("genenvs-secret-policy-"));
 
@@ -165,6 +222,20 @@ describe("generation destination safety", () => {
     expect(
       await readFile(path.join(outputRoot, "nested/config.env"), "utf8"),
     ).toBe('VALUE="safe"\n');
+  });
+
+  test("preserves permissions when replacing an existing file", async () => {
+    if (process.platform === "win32") return;
+
+    const outputRoot = await mkdtemp(joinTmp("genenvs-mode-"));
+    const target = path.join(outputRoot, "config.env");
+    await writeFile(target, "keep me");
+    await chmod(target, 0o600);
+
+    await generate(outputRoot, createConfig("replacement", { dirs: ["."] }));
+
+    expect((await stat(target)).mode & 0o7777).toBe(0o600);
+    expect(await readFile(target, "utf8")).toBe('VALUE="replacement"\n');
   });
 
   test("rejects absolute, traversing, and sibling-prefix destinations", async () => {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { lstat, mkdir, rename, rm, stat } from "node:fs/promises";
+import { chmod, lstat, mkdir, rename, rm, stat } from "node:fs/promises";
 
 import path from "node:path";
 import { ArkErrors } from "arktype";
@@ -446,50 +446,65 @@ function escapeCommentControlCharacters(value: string): string {
 
 type Field = {
   key: string;
-  value?: {
-    required?: Field[];
-    optional?: Field[];
-    meta?: string | { description?: string; secret?: boolean };
-  };
+  value?: unknown;
+};
+
+type SchemaNode = {
+  meta?: string | { description?: string; secret?: boolean };
+  optional?: Field[];
+  required?: Field[];
+  [key: string]: unknown;
 };
 
 export function getSchemaDescriptions(schema: {
-  configure: () => { json: { required?: Field[]; optional?: Field[] } };
+  configure: () => { json: SchemaNode };
 }) {
   const descriptions: Record<string, { description: string; secret: boolean }> =
     {};
   const conf = schema.configure();
-  const { required = [], optional = [] } = conf.json;
 
-  function processFields(fields: Field[], prefix = "") {
+  function processFields(fields: Field[], prefix: string) {
     for (const field of fields) {
       const fullKey = prefix ? `${prefix}.${field.key}` : field.key;
-
-      // Get description if available
-      const meta = field.value?.meta;
-      if (meta) {
-        let description: string;
-        let secret = false;
-        if (typeof meta === "object" && meta !== null) {
-          const metaObj = meta as { description?: string; secret?: boolean };
-          description = metaObj.description ?? "";
-          secret = metaObj.secret ?? false;
-        } else {
-          description = meta ?? "";
-        }
-        descriptions[fullKey] = { description, secret };
-      }
-
-      const { required = [], optional = [] } = field.value || {};
-      const nestedFields = [...required, ...optional];
-      processFields(nestedFields, fullKey);
+      processNode(field.value, fullKey);
     }
   }
 
-  processFields([...required, ...optional]);
+  function processNode(node: unknown, currentPath: string): void {
+    if (Array.isArray(node)) {
+      for (const child of node) processNode(child, currentPath);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+
+    const schemaNode = node as SchemaNode;
+    const meta = schemaNode.meta;
+    if (meta !== undefined && currentPath) {
+      const previous = descriptions[currentPath];
+      const description =
+        typeof meta === "string"
+          ? meta || previous?.description || ""
+          : meta.description || previous?.description || "";
+      const secret =
+        previous?.secret === true ||
+        (typeof meta === "object" && meta.secret === true);
+      descriptions[currentPath] = { description, secret };
+    }
+
+    processFields(schemaNode.required ?? [], currentPath);
+    processFields(schemaNode.optional ?? [], currentPath);
+
+    for (const [key, child] of Object.entries(schemaNode)) {
+      if (["meta", "required", "optional"].includes(key)) continue;
+      processNode(child, currentPath);
+    }
+  }
+
+  processNode(conf.json, "");
   return descriptions;
 }
 
+/** An environment artifact rendered in memory without filesystem writes. */
 export type RenderedEnvFile = Readonly<{
   path: string;
   content: string;
@@ -498,14 +513,17 @@ export type RenderedEnvFile = Readonly<{
   variables?: readonly RenderedEnvVariable[];
 }>;
 
+/** Output formats supported by in-memory rendering. */
 export type RenderedEnvFormat = "env" | "js" | "ts" | "yaml" | "toml";
 
+/** A flattened variable exposed by an ENV artifact. */
 export type RenderedEnvVariable = Readonly<{
   name: string;
   value: string;
   secret: boolean;
 }>;
 
+/** Controls how fields marked as secrets may appear in rendered output. */
 export type SecretRenderPolicy = "error" | "redact" | "include";
 
 export type RenderEnvOptions = Readonly<{
@@ -1011,6 +1029,7 @@ export async function generateEnv<T extends ExportEnvSchema>(
             `output destination <${stagedFile.absPath}> must be a regular file`,
           );
         }
+        await chmod(stagedFile.tempPath, targetStat.mode & 0o7777);
         stagedFile.backupPath = `${stagedFile.absPath}.genenvs-${crypto.randomUUID()}.bak`;
         await rename(stagedFile.absPath, stagedFile.backupPath);
       } catch (error) {

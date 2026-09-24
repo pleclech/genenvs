@@ -31,6 +31,7 @@ function quoteEnvString(value: string): string {
   );
 }
 
+/** Converts a supported ENV value to the raw string passed to child processes. */
 export function envValueToString(value: unknown): string {
   if (value === null || value === undefined) {
     return "null";
