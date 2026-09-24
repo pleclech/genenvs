@@ -112,6 +112,7 @@ const help = await run([packedCli, "help"], temporaryDir);
 assert(help.exitCode === 0, `Packed CLI failed:\n${help.stderr}`);
 assert(help.stdout.includes("genenvs [command]"), "Packed CLI help is invalid");
 assert(help.stdout.includes("check"), "Packed CLI check command is missing");
+assert(help.stdout.includes("diff"), "Packed CLI diff command is missing");
 assert(
   help.stdout.includes("--allow-plaintext-secrets"),
   "Packed CLI secret option is missing",

@@ -300,6 +300,9 @@ genenvs generate <env-name>
 # Validate every environment without writing files
 genenvs check
 
+# Compare two environments with secrets redacted
+genenvs diff local prod
+
 # Options
 genenvs generate dev --dry-run             # Preview changes
 genenvs generate prod --cwd ./             # Change working directory
@@ -309,6 +312,7 @@ genenvs generate dev --project api,web     # Generate only specific projects
 genenvs generate dev --no-env-comments     # Generate without .env comments
 genenvs generate prod --allow-plaintext-secrets # Explicitly write marked secrets
 genenvs check --project api,web             # Validate selected projects in every environment
+genenvs diff local prod --project api       # Compare one project
 ```
 
 ### CLI Options
@@ -334,6 +338,12 @@ Fields marked with `type(...).configure({ secret: true })` are redacted during
 `--allow-plaintext-secrets`. This metadata is a disclosure policy, not
 encryption or secret storage; keep source values in an external secret system or
 encrypted file.
+
+`genenvs diff <left> <right>` compares generated artifacts by relative output
+path without writing them. Changed artifacts are printed as complete `---` and
+`+++` blocks with secret fields replaced by `[REDACTED]`. It exits with status 0
+when the redacted outputs match and 1 when they differ. Changes confined to
+secret values are intentionally hidden.
 
 ### CLI Directory Handling
 

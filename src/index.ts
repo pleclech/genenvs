@@ -1061,8 +1061,97 @@ type CliCommand =
     }
   | { name: "help"; description: string; options: CliOptions; args: string[] }
   | { name: "check"; description: string; options: CliOptions; args: string[] }
+  | { name: "diff"; description: string; options: CliOptions; args: string[] }
   | { name: "list"; description: string; options: CliOptions; args: string[] }
   | { name: "init"; description: string; options: CliOptions; args: string[] };
+
+async function loadEnvironmentForCli(
+  envName: string,
+  baseDir: string,
+): ReturnType<typeof loadEnvironmentConfig> {
+  try {
+    return await loadEnvironmentConfig(envName, baseDir);
+  } catch {
+    throw new Error(`${envName}: environment module could not be loaded`);
+  }
+}
+
+async function renderEnvironmentForDiff(
+  envName: string,
+  baseDir: string,
+  projects?: readonly string[],
+): Promise<Map<string, string>> {
+  const loaded = await loadEnvironmentForCli(envName, baseDir);
+
+  try {
+    const renderedFiles = renderEnv(loaded.config, {
+      fileIndent: "  ",
+      generatedAt: new Date(0),
+      noEnvComments: true,
+      outputRoot: baseDir,
+      projects,
+      secrets: "redact",
+      sourceModulePath: loaded.modulePath,
+    });
+    return new Map(
+      renderedFiles.map((artifact) => [
+        path.relative(baseDir, artifact.path).split(path.sep).join("/"),
+        artifact.content,
+      ]),
+    );
+  } catch (error) {
+    throw new Error(
+      `${envName}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function printDiffContent(prefix: "-" | "+", content: string): void {
+  const lines = content.endsWith("\n")
+    ? content.slice(0, -1).split("\n")
+    : content.split("\n");
+  for (const line of lines) console.log(`${prefix}${line}`);
+}
+
+async function diffEnvironments(
+  leftEnvName: string,
+  rightEnvName: string,
+  baseDir: string,
+  projects?: readonly string[],
+): Promise<boolean> {
+  const leftArtifacts = await renderEnvironmentForDiff(
+    leftEnvName,
+    baseDir,
+    projects,
+  );
+  const rightArtifacts = await renderEnvironmentForDiff(
+    rightEnvName,
+    baseDir,
+    projects,
+  );
+  const artifactPaths = Array.from(
+    new Set([...leftArtifacts.keys(), ...rightArtifacts.keys()]),
+  ).sort((a, b) => a.localeCompare(b));
+  let changed = false;
+
+  for (const artifactPath of artifactPaths) {
+    const leftContent = leftArtifacts.get(artifactPath);
+    const rightContent = rightArtifacts.get(artifactPath);
+    if (leftContent === rightContent) continue;
+
+    changed = true;
+    console.log(
+      `--- ${leftContent === undefined ? "/dev/null" : `${leftEnvName}:${artifactPath}`}`,
+    );
+    console.log(
+      `+++ ${rightContent === undefined ? "/dev/null" : `${rightEnvName}:${artifactPath}`}`,
+    );
+    if (leftContent !== undefined) printDiffContent("-", leftContent);
+    if (rightContent !== undefined) printDiffContent("+", rightContent);
+  }
+
+  return changed;
+}
 
 async function checkEnvironments(
   baseDir: string,
@@ -1080,12 +1169,7 @@ async function checkEnvironments(
   }
 
   for (const envName of environmentNames) {
-    let loaded: Awaited<ReturnType<typeof loadEnvironmentConfig>>;
-    try {
-      loaded = await loadEnvironmentConfig(envName, baseDir);
-    } catch {
-      throw new Error(`${envName}: environment module could not be loaded`);
-    }
+    const loaded = await loadEnvironmentForCli(envName, baseDir);
 
     try {
       const renderedFiles = renderEnv(loaded.config, {
@@ -1183,6 +1267,7 @@ Usage:
 Commands:
   generate <env-name>    Generate environment configuration files
   check                  Validate all environment configurations
+  diff <left> <right>    Compare two environments with secrets redacted
   init                   Initialize example environment files
   list                   List available projects
   help                   Show this help message
@@ -1201,6 +1286,7 @@ Examples:
   genenvs init                          Initialize example environment files
   genenvs generate local                Generate local environment config
   genenvs check                         Validate every environment
+  genenvs diff local prod               Compare local and prod safely
   genenvs generate prod --dry-run       Preview prod environment config
   genenvs generate prod --allow-plaintext-secrets  Write marked secrets
   genenvs generate local --cwd ./project Generate from specific directory
@@ -1293,6 +1379,18 @@ function parseCliArgs(args: string[]): CliCommand {
         description: "Validate all environment configurations",
         options,
         args: [],
+      };
+    case "diff":
+      if (parsedArgs.length !== 2) {
+        throw new Error(
+          "diff command requires exactly two arguments: the environment names",
+        );
+      }
+      return {
+        name: "diff",
+        description: "Compare two environments with secrets redacted",
+        options,
+        args: parsedArgs,
       };
     case "list":
       // require no args
@@ -1623,6 +1721,18 @@ async function runCli() {
         break;
       case "check":
         await checkEnvironments(process.cwd(), command.options.projects);
+        break;
+      case "diff":
+        if (
+          await diffEnvironments(
+            command.args[0],
+            command.args[1],
+            process.cwd(),
+            command.options.projects,
+          )
+        ) {
+          process.exitCode = 1;
+        }
         break;
       case "list":
         printProjects(process.cwd());

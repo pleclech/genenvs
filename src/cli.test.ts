@@ -232,6 +232,77 @@ export const config = makeConfig(
     );
   }, 15_000);
 
+  test("diff compares selected artifacts without exposing secrets", async () => {
+    const projectDir = await mkdtemp(path.join(tmpdir(), "genenvs-diff-cli-"));
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "base.env.ts"),
+      `
+import { makeConfig, makeEnv, type } from ${JSON.stringify(packageUrl)};
+export const Schema = type({
+  mode: "string",
+  token: type("string").configure({ secret: true }),
+});
+export const baseEnv = makeEnv(Schema, { mode: "base", token: "base-secret" });
+export const config = makeConfig(
+  baseEnv,
+  { project: "api", file: "config.env", dirs: ["api"], keys: [".mode", ".token"] },
+  { project: "web", file: "web.env", dirs: ["web"], keys: [".mode"] },
+);
+`,
+    );
+    for (const [name, secret] of [
+      ["local", "local-secret"],
+      ["prod", "prod-secret"],
+    ]) {
+      await writeFile(
+        path.join(projectDir, `${name}.env.ts`),
+        `
+import { makeEnv } from ${JSON.stringify(packageUrl)};
+import { Schema, baseEnv, config } from "./base.env.ts";
+config.setEnv(makeEnv(Schema, baseEnv, { mode: ${JSON.stringify(name)}, token: ${JSON.stringify(secret)} }));
+export { config };
+`,
+      );
+    }
+
+    const result = await runCli([
+      "diff",
+      "local",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+    ]);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toContain("--- local:api/config.env");
+    expect(result.stdout).toContain("+++ prod:api/config.env");
+    expect(result.stdout).toContain('-MODE="local"');
+    expect(result.stdout).toContain('+MODE="prod"');
+    expect(result.stdout).toContain('TOKEN="[REDACTED]"');
+    expect(result.stdout).not.toContain("local-secret");
+    expect(result.stdout).not.toContain("prod-secret");
+    expect(result.stdout).not.toContain("web.env");
+    expect(
+      await Bun.file(path.join(projectDir, "api/config.env")).exists(),
+    ).toBe(false);
+
+    const identical = await runCli([
+      "diff",
+      "local",
+      "local",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+    ]);
+    expect(identical.exitCode).toBe(0);
+    expect(identical.stdout).not.toContain("---");
+    expect(identical.stdout).not.toContain("local-secret");
+  });
+
   test("help, list, and initialization work", async () => {
     const help = await runCli(["help"]);
     expect(help.exitCode).toBe(0);
