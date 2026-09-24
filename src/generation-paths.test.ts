@@ -88,6 +88,7 @@ describe("renderEnv", () => {
           'VALUE="memory"\n',
         project: "default",
         format: "env",
+        variables: [{ name: "VALUE", value: "memory", secret: false }],
       },
     ]);
     expect(await Bun.file(target).exists()).toBe(false);
@@ -135,6 +136,10 @@ describe("renderEnv", () => {
     expect(artifact.content).toBe(
       'DATABASE_USERNAME="public"\nDATABASE_PASSWORD="private-value"\n',
     );
+    expect(artifact.variables).toEqual([
+      { name: "DATABASE_USERNAME", value: "public", secret: false },
+      { name: "DATABASE_PASSWORD", value: "private-value", secret: true },
+    ]);
   });
 
   test("rejects unknown secret policies at runtime", async () => {

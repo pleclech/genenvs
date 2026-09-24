@@ -249,7 +249,7 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
 
 - `makeEnv(schema, baseEnv?, overrides?)`: Creates an environment configuration object with type-safe validation
 - `makeConfig(env, options)`: Defines how and where to export configuration files
-- `renderEnv(config, options)`: Validates and renders ordered `{ path, content, project, format }` artifacts without writing files
+- `renderEnv(config, options)`: Validates and renders ordered `{ path, content, project, format, variables? }` artifacts without writing files
 - `type(definition)`: Defines schema types using arktype syntax (imported from `arktype`)
 - `envVar(name, default?)`: References environment variables with optional defaults
 
@@ -266,6 +266,7 @@ const artifacts = renderEnv(config, {
 
 for (const artifact of artifacts) {
     console.log(artifact.project, artifact.format, artifact.path, artifact.content);
+    if (artifact.format === "env") console.log(artifact.variables);
 }
 ```
 
@@ -306,6 +307,12 @@ genenvs diff local prod
 # Print a deterministic, redacted JSON manifest for adapters
 genenvs manifest prod
 
+# Stream ConfigMap and Secret resources to Kubernetes
+genenvs kubernetes prod --project api --allow-plaintext-secrets | kubectl apply -f -
+
+# Run an application with generated variables and no env file
+genenvs exec prod --project api --allow-plaintext-secrets -- bun run start
+
 # Options
 genenvs generate dev --dry-run             # Preview changes
 genenvs generate prod --cwd ./             # Change working directory
@@ -317,12 +324,14 @@ genenvs generate prod --allow-plaintext-secrets # Explicitly write marked secret
 genenvs check --project api,web             # Validate selected projects in every environment
 genenvs diff local prod --project api       # Compare one project
 genenvs manifest prod --project api         # Export one project as redacted JSON
+genenvs kubernetes prod --project api --allow-plaintext-secrets # Print Kubernetes YAML
+genenvs exec prod --project api --allow-plaintext-secrets -- bun run start
 ```
 
 ### CLI Options
 
 - `--dry-run`: Show what would be generated without writing files
-- `--allow-plaintext-secrets`: Permit fields marked `secret: true` in generated files
+- `--allow-plaintext-secrets`: Permit fields marked `secret: true` in generated or delivered output
 - `--cwd <path>`: Change the working directory (default: current directory)
 - `--rebase <path>`: Output directory for generated files (default: same as input)
 - `--flat`: Generate all files in the root of the output directory (requires --rebase)
@@ -355,6 +364,20 @@ normalized relative path, format, and redacted content. Artifacts are sorted by
 path, generated comments are omitted, and no files are written, so the output
 can be piped into Docker, Kubernetes, HTTP, or other delivery adapters. The CLI
 manifest never includes plaintext values marked as secrets.
+
+`genenvs kubernetes <env-name>` converts selected `.env` artifacts into one
+`ConfigMap` per project and places marked secret variables in a separate
+`Secret`. It writes a deterministic multi-document YAML stream to stdout and
+does not write files. Kubernetes Secrets are not encrypted: when marked secrets
+are selected, `--allow-plaintext-secrets` is required before their values can be
+printed. Pipe the result directly to a protected deployment command rather than
+storing it in source control.
+
+`genenvs exec <env-name> [options] -- <command...>` starts a child process with
+variables from the selected `.env` artifacts added to its environment. It does
+not invoke a shell or write files, and it returns the child's exit status.
+Marked secrets require `--allow-plaintext-secrets`. Conflicting variable names
+across selected projects are rejected.
 
 ### CLI Directory Handling
 

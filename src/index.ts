@@ -6,7 +6,7 @@ import path from "node:path";
 import { ArkErrors } from "arktype";
 import { Glob } from "bun";
 import _ from "lodash";
-import { serializeEnvObject } from "./env";
+import { envValueToString, serializeEnvObject } from "./env";
 import { serializeJsObject, serializeJsValue } from "./js";
 import { serializeTomlObject } from "./toml";
 import { serializeYamlObject } from "./yaml";
@@ -495,9 +495,16 @@ export type RenderedEnvFile = Readonly<{
   content: string;
   project: string;
   format: RenderedEnvFormat;
+  variables?: readonly RenderedEnvVariable[];
 }>;
 
 export type RenderedEnvFormat = "env" | "js" | "ts" | "yaml" | "toml";
+
+export type RenderedEnvVariable = Readonly<{
+  name: string;
+  value: string;
+  secret: boolean;
+}>;
 
 export type SecretRenderPolicy = "error" | "redact" | "include";
 
@@ -570,6 +577,51 @@ function redactSecretValue(
   return redacted;
 }
 
+function collectRenderedEnvVariables(
+  value: unknown,
+  valuePath: readonly string[],
+  nameSegments: readonly string[],
+  prefix: string | undefined,
+  secretPaths: readonly { segments: readonly string[] }[],
+  secrets: SecretRenderPolicy,
+  variables: Map<string, RenderedEnvVariable>,
+): void {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const entries = Object.entries(value);
+    if (entries.length > 0) {
+      for (const [key, childValue] of entries) {
+        collectRenderedEnvVariables(
+          childValue,
+          [...valuePath, key],
+          [...nameSegments, key],
+          prefix,
+          secretPaths,
+          secrets,
+          variables,
+        );
+      }
+      return;
+    }
+  }
+
+  const name =
+    `${prefix ? `${prefix}_` : ""}${nameSegments.join("_")}`.toUpperCase();
+  if (variables.has(name)) {
+    throw new Error(`duplicate ENV key <${name}>`);
+  }
+  const secret = secretPaths.some(
+    ({ segments }) =>
+      pathStartsWith(valuePath, segments) ||
+      pathStartsWith(segments, valuePath),
+  );
+  variables.set(name, {
+    name,
+    value:
+      secret && secrets === "redact" ? "[REDACTED]" : envValueToString(value),
+    secret,
+  });
+}
+
 /**
  * Renders environment configuration into memory without writing files.
  */
@@ -600,6 +652,7 @@ export function renderEnv<T extends ExportEnvSchema>(
       chunks: string[];
       format: RenderedEnvFormat;
       project: string;
+      variables?: Map<string, RenderedEnvVariable>;
     }
   >();
   const descriptions = getSchemaDescriptions(_config.env.$schema);
@@ -701,10 +754,13 @@ export function renderEnv<T extends ExportEnvSchema>(
       }
 
       const output: string[] = [];
+      const variables =
+        fileType === "ENV" ? new Map<string, RenderedEnvVariable>() : undefined;
       plannedFiles.set(absPath, {
         chunks: output,
         format: fileType.toLowerCase() as RenderedEnvFormat,
         project: config.project ?? "default",
+        variables,
       });
 
       if (!noEnvComments) {
@@ -777,6 +833,15 @@ export function renderEnv<T extends ExportEnvSchema>(
             break;
           case "ENV":
             envEntries.push([cleanPaths.join("_"), value]);
+            collectRenderedEnvVariables(
+              selectedValue,
+              cleanPaths,
+              cleanPaths,
+              config.prefix,
+              secretPaths,
+              secrets,
+              variables as Map<string, RenderedEnvVariable>,
+            );
             break;
           case "YAML":
             {
@@ -863,6 +928,9 @@ export function renderEnv<T extends ExportEnvSchema>(
     content: artifact.chunks.join(""),
     project: artifact.project,
     format: artifact.format,
+    ...(artifact.variables
+      ? { variables: Array.from(artifact.variables.values()) }
+      : {}),
   }));
 }
 
@@ -1085,6 +1153,13 @@ type CliCommand =
       options: CliOptions;
       args: string[];
     }
+  | {
+      name: "kubernetes";
+      description: string;
+      options: CliOptions;
+      args: string[];
+    }
+  | { name: "exec"; description: string; options: CliOptions; args: string[] }
   | { name: "list"; description: string; options: CliOptions; args: string[] }
   | { name: "init"; description: string; options: CliOptions; args: string[] };
 
@@ -1170,6 +1245,180 @@ async function printEnvironmentManifest(
       `${envName}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+}
+
+async function renderEnvironmentVariables(
+  envName: string,
+  baseDir: string,
+  projects: readonly string[] | undefined,
+  allowPlaintextSecrets: boolean,
+): Promise<Map<string, Map<string, RenderedEnvVariable>>> {
+  const loaded = await loadEnvironmentForCli(envName, baseDir);
+
+  try {
+    const renderedFiles = renderEnv(loaded.config, {
+      generatedAt: new Date(0),
+      noEnvComments: true,
+      outputRoot: baseDir,
+      projects,
+      secrets: allowPlaintextSecrets ? "include" : "error",
+      sourceModulePath: loaded.modulePath,
+    });
+    const envFiles = renderedFiles.filter(
+      (artifact) => artifact.format === "env",
+    );
+    if (envFiles.length === 0) {
+      throw new Error("selected projects do not define any .env artifacts");
+    }
+
+    const variablesByProject = new Map<
+      string,
+      Map<string, RenderedEnvVariable>
+    >();
+    for (const artifact of envFiles) {
+      const projectVariables =
+        variablesByProject.get(artifact.project) ??
+        new Map<string, RenderedEnvVariable>();
+      for (const variable of artifact.variables ?? []) {
+        const existing = projectVariables.get(variable.name);
+        if (
+          existing &&
+          (existing.value !== variable.value ||
+            existing.secret !== variable.secret)
+        ) {
+          throw new Error(
+            `conflicting ENV key <${variable.name}> in project <${artifact.project}>`,
+          );
+        }
+        projectVariables.set(variable.name, variable);
+      }
+      variablesByProject.set(artifact.project, projectVariables);
+    }
+    return variablesByProject;
+  } catch (error) {
+    throw new Error(
+      `${envName}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function kubernetesResourceName(project: string, envName: string): string {
+  const name = `genenvs-${project}-${envName}`
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 63)
+    .replace(/-+$/g, "");
+  if (!name) throw new Error("unable to derive a Kubernetes resource name");
+  return name;
+}
+
+async function printKubernetesResources(
+  envName: string,
+  baseDir: string,
+  projects: readonly string[] | undefined,
+  allowPlaintextSecrets: boolean,
+): Promise<void> {
+  const variablesByProject = await renderEnvironmentVariables(
+    envName,
+    baseDir,
+    projects,
+    allowPlaintextSecrets,
+  );
+  const resources: unknown[] = [];
+  const resourceNames = new Set<string>();
+
+  for (const [project, variables] of Array.from(
+    variablesByProject.entries(),
+  ).sort(([left], [right]) => left.localeCompare(right))) {
+    const publicData = Object.create(null) as Record<string, string>;
+    const secretData = Object.create(null) as Record<string, string>;
+    for (const variable of Array.from(variables.values()).sort((left, right) =>
+      left.name.localeCompare(right.name),
+    )) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(variable.name)) {
+        throw new Error(
+          `${envName}: ENV key <${variable.name}> is not valid for Kubernetes`,
+        );
+      }
+      (variable.secret ? secretData : publicData)[variable.name] =
+        variable.value;
+    }
+
+    const name = kubernetesResourceName(project, envName);
+    if (Object.keys(publicData).length > 0) {
+      if (resourceNames.has(name)) {
+        throw new Error(
+          `${envName}: multiple resources resolve to Kubernetes name <${name}>`,
+        );
+      }
+      resourceNames.add(name);
+      resources.push({
+        apiVersion: "v1",
+        kind: "ConfigMap",
+        metadata: { name },
+        data: publicData,
+      });
+    }
+    if (Object.keys(secretData).length > 0) {
+      const secretName = `${name.slice(0, 55).replace(/-+$/g, "")}-secrets`;
+      if (resourceNames.has(secretName)) {
+        throw new Error(
+          `${envName}: multiple resources resolve to Kubernetes name <${secretName}>`,
+        );
+      }
+      resourceNames.add(secretName);
+      resources.push({
+        apiVersion: "v1",
+        kind: "Secret",
+        metadata: { name: secretName },
+        type: "Opaque",
+        stringData: secretData,
+      });
+    }
+  }
+
+  console.log(
+    resources.map((resource) => serializeYamlObject(resource)).join("\n---\n"),
+  );
+}
+
+async function executeWithEnvironment(
+  envName: string,
+  command: readonly string[],
+  baseDir: string,
+  projects: readonly string[] | undefined,
+  allowPlaintextSecrets: boolean,
+): Promise<number> {
+  const variablesByProject = await renderEnvironmentVariables(
+    envName,
+    baseDir,
+    projects,
+    allowPlaintextSecrets,
+  );
+  const childEnv = { ...process.env };
+  const injected = new Map<string, string>();
+  for (const variables of variablesByProject.values()) {
+    for (const variable of variables.values()) {
+      const existing = injected.get(variable.name);
+      if (existing !== undefined && existing !== variable.value) {
+        throw new Error(
+          `${envName}: conflicting ENV key <${variable.name}> across selected projects`,
+        );
+      }
+      injected.set(variable.name, variable.value);
+      childEnv[variable.name] = variable.value;
+    }
+  }
+
+  const child = Bun.spawn([...command], {
+    cwd: baseDir,
+    env: childEnv,
+    stdin: "inherit",
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  return await child.exited;
 }
 
 function printDiffContent(prefix: "-" | "+", content: string): void {
@@ -1335,6 +1584,9 @@ Commands:
   check                  Validate all environment configurations
   diff <left> <right>    Compare two environments with secrets redacted
   manifest <env-name>    Print a deterministic redacted JSON manifest
+  kubernetes <env-name>  Print Kubernetes ConfigMap and Secret YAML
+  exec <env-name> -- <command...>
+                         Run a command with generated environment variables
   init                   Initialize example environment files
   list                   List available projects
   help                   Show this help message
@@ -1342,7 +1594,7 @@ Commands:
 Options:
   --dry-run             Show what would be generated without writing files
   --allow-plaintext-secrets
-                        Permit secret fields in generated files
+                        Permit secret fields in generated or delivered output
   --cwd <path>          Change the working directory (default: current directory)
   --no-env-comments     Generate .env files without comments or headers
   --project <name>      Project name to filter environment files
@@ -1355,6 +1607,10 @@ Examples:
   genenvs check                         Validate every environment
   genenvs diff local prod               Compare local and prod safely
   genenvs manifest prod                 Print redacted artifacts as JSON
+  genenvs kubernetes prod --project api --allow-plaintext-secrets
+                                         Print Kubernetes resources as YAML
+  genenvs exec local --project api --allow-plaintext-secrets -- bun run start
+                                         Run a command without writing env files
   genenvs generate prod --dry-run       Preview prod environment config
   genenvs generate prod --allow-plaintext-secrets  Write marked secrets
   genenvs generate local --cwd ./project Generate from specific directory
@@ -1377,6 +1633,10 @@ function parseCliArgs(args: string[]): CliCommand {
 
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
+    if (command === "exec" && arg === "--") {
+      parsedArgs.push(...args.slice(i));
+      break;
+    }
     switch (arg) {
       case "--dry-run":
         options.dryRun = true;
@@ -1469,6 +1729,34 @@ function parseCliArgs(args: string[]): CliCommand {
       return {
         name: "manifest",
         description: "Print a deterministic redacted JSON manifest",
+        options,
+        args: parsedArgs,
+      };
+    case "kubernetes":
+      if (parsedArgs.length !== 1) {
+        throw new Error(
+          "kubernetes command requires exactly one argument: the environment name",
+        );
+      }
+      return {
+        name: "kubernetes",
+        description: "Print Kubernetes ConfigMap and Secret YAML",
+        options,
+        args: parsedArgs,
+      };
+    case "exec":
+      if (
+        parsedArgs.length < 3 ||
+        parsedArgs[1] !== "--" ||
+        parsedArgs[2].length === 0
+      ) {
+        throw new Error(
+          "exec command requires an environment name and command: exec <env-name> -- <command...>",
+        );
+      }
+      return {
+        name: "exec",
+        description: "Run a command with generated environment variables",
         options,
         args: parsedArgs,
       };
@@ -1755,7 +2043,11 @@ async function runCli() {
       const targetDir = await validateDirectory(command.options.cwd);
       process.chdir(targetDir);
       command.options.cwd = targetDir;
-      if (command.name !== "manifest") {
+      if (
+        command.name !== "manifest" &&
+        command.name !== "kubernetes" &&
+        command.name !== "exec"
+      ) {
         console.log(`Changed working directory to: ${targetDir}`);
       }
     }
@@ -1821,6 +2113,23 @@ async function runCli() {
           command.args[0],
           process.cwd(),
           command.options.projects,
+        );
+        break;
+      case "kubernetes":
+        await printKubernetesResources(
+          command.args[0],
+          process.cwd(),
+          command.options.projects,
+          command.options.allowPlaintextSecrets,
+        );
+        break;
+      case "exec":
+        process.exitCode = await executeWithEnvironment(
+          command.args[0],
+          command.args.slice(2),
+          process.cwd(),
+          command.options.projects,
+          command.options.allowPlaintextSecrets,
         );
         break;
       case "list":

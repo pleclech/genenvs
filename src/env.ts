@@ -31,12 +31,12 @@ function quoteEnvString(value: string): string {
   );
 }
 
-function serializeEnvValue(value: unknown): string {
+export function envValueToString(value: unknown): string {
   if (value === null || value === undefined) {
     return "null";
   }
   if (typeof value === "string") {
-    return quoteEnvString(value);
+    return value;
   }
   if (typeof value === "number" || typeof value === "boolean") {
     return value.toString();
@@ -47,9 +47,17 @@ function serializeEnvValue(value: unknown): string {
     if (jsonStr === undefined) {
       throw new Error(`Unsupported ENV value: ${typeof value}`);
     }
-    return quoteEnvString(jsonStr);
+    return jsonStr;
   }
   throw new Error(`Unsupported ENV value: ${typeof value} is not supported`);
+}
+
+function serializeEnvValue(value: unknown): string {
+  const stringValue = envValueToString(value);
+  return typeof value === "string" ||
+    (typeof value === "object" && value !== null)
+    ? quoteEnvString(stringValue)
+    : stringValue;
 }
 
 function flattenObject(

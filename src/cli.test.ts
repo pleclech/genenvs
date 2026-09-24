@@ -94,6 +94,29 @@ export const config = makeConfig(
   return projectDir;
 }
 
+async function createDeliveryProject(): Promise<string> {
+  const projectDir = await mkdtemp(
+    path.join(tmpdir(), "genenvs-delivery-cli-"),
+  );
+  const packageUrl = pathToFileURL(CLI_ENTRY).href;
+  await writeFile(
+    path.join(projectDir, "prod.env.ts"),
+    `
+import { makeConfig, makeEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({
+  publicValue: "string",
+  token: type("string").configure({ secret: true }),
+});
+export const config = makeConfig(
+  makeEnv(Schema, { publicValue: "visible", token: "private-value" }),
+  { project: "api", file: "config.env", dirs: ["api"], prefix: "APP", keys: [".publicValue", ".token"] },
+  { project: "web", file: "config.env", dirs: ["web"], keys: [".publicValue"] },
+);
+`,
+  );
+  return projectDir;
+}
+
 beforeAll(async () => {
   const result = await run([process.execPath, "run", "build"]);
   if (result.exitCode !== 0) {
@@ -279,6 +302,107 @@ export const config = makeConfig(
     expect(
       await Bun.file(path.join(projectDir, "web/config.yaml")).exists(),
     ).toBe(false);
+  });
+
+  test("kubernetes emits ConfigMap and Secret YAML without writing files", async () => {
+    const projectDir = await createDeliveryProject();
+
+    const blocked = await runCli([
+      "kubernetes",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+    ]);
+    expect(blocked.exitCode).not.toBe(0);
+    expect(blocked.stderr).toContain("secret field <token>");
+    expect(blocked.stdout).not.toContain("private-value");
+    expect(blocked.stderr).not.toContain("private-value");
+
+    const result = await runCli([
+      "kubernetes",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+      "--allow-plaintext-secrets",
+    ]);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain('kind: "ConfigMap"');
+    expect(result.stdout).toContain('name: "genenvs-api-prod"');
+    expect(result.stdout).toContain('APP_PUBLICVALUE: "visible"');
+    expect(result.stdout).toContain('kind: "Secret"');
+    expect(result.stdout).toContain('name: "genenvs-api-prod-secrets"');
+    expect(result.stdout).toContain('APP_TOKEN: "private-value"');
+    expect(result.stdout).not.toContain("web");
+    expect(result.stdout).toContain("\n---\n");
+    expect(
+      await Bun.file(path.join(projectDir, "api/config.env")).exists(),
+    ).toBe(false);
+  });
+
+  test("exec injects selected variables without writing files", async () => {
+    const projectDir = await createDeliveryProject();
+    const script =
+      "console.log(JSON.stringify({ publicValue: process.env.APP_PUBLICVALUE, token: process.env.APP_TOKEN }))";
+
+    const blocked = await runCli([
+      "exec",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+      "--",
+      process.execPath,
+      "-e",
+      script,
+    ]);
+    expect(blocked.exitCode).not.toBe(0);
+    expect(blocked.stderr).toContain("secret field <token>");
+    expect(blocked.stdout).not.toContain("private-value");
+
+    const result = await runCli([
+      "exec",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+      "--allow-plaintext-secrets",
+      "--",
+      process.execPath,
+      "-e",
+      script,
+    ]);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout)).toEqual({
+      publicValue: "visible",
+      token: "private-value",
+    });
+    expect(
+      await Bun.file(path.join(projectDir, "api/config.env")).exists(),
+    ).toBe(false);
+
+    const failed = await runCli([
+      "exec",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--project",
+      "web",
+      "--",
+      process.execPath,
+      "-e",
+      "process.exit(7)",
+    ]);
+    expect(failed.exitCode).toBe(7);
   });
 
   test("diff compares selected artifacts without exposing secrets", async () => {

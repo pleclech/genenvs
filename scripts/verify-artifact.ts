@@ -118,6 +118,11 @@ assert(
   "Packed CLI manifest command is missing",
 );
 assert(
+  help.stdout.includes("kubernetes"),
+  "Packed CLI kubernetes command is missing",
+);
+assert(help.stdout.includes("exec"), "Packed CLI exec command is missing");
+assert(
   help.stdout.includes("--allow-plaintext-secrets"),
   "Packed CLI secret option is missing",
 );
@@ -165,5 +170,54 @@ if (Bun.YAML.parse(output).value !== "consumer") {
 `,
 );
 await runChecked([process.execPath, "smoke.ts"], consumerDir);
+
+await writeFile(
+  path.join(consumerDir, "delivery.env.ts"),
+  `
+import { makeConfig, makeEnv, type } from "@atoc/genenvs";
+const Schema = type({
+  publicValue: "string",
+  token: type("string").configure({ secret: true }),
+});
+export const config = makeConfig(
+  makeEnv(Schema, { publicValue: "visible", token: "private-value" }),
+  { file: "config.env", dirs: ["."], prefix: "APP", keys: [".publicValue", ".token"] },
+);
+`,
+);
+const kubernetes = await run(
+  [packedCli, "kubernetes", "delivery", "--allow-plaintext-secrets"],
+  consumerDir,
+);
+assert(
+  kubernetes.exitCode === 0,
+  `Packed Kubernetes command failed:\n${kubernetes.stderr}`,
+);
+assert(
+  kubernetes.stdout.includes('APP_PUBLICVALUE: "visible"') &&
+    kubernetes.stdout.includes('APP_TOKEN: "private-value"'),
+  "Packed Kubernetes output is invalid",
+);
+const executed = await run(
+  [
+    packedCli,
+    "exec",
+    "delivery",
+    "--allow-plaintext-secrets",
+    "--",
+    process.execPath,
+    "-e",
+    "console.log(process.env.APP_PUBLICVALUE + ':' + process.env.APP_TOKEN)",
+  ],
+  consumerDir,
+);
+assert(
+  executed.exitCode === 0,
+  `Packed exec command failed:\n${executed.stderr}`,
+);
+assert(
+  executed.stdout.trim() === "visible:private-value",
+  "Packed exec environment is invalid",
+);
 
 console.log(`Verified packed artifact (${packedFiles.length} entries)`);
