@@ -9,7 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { generateEnv, makeConfig, makeEnv, type } from "./index";
+import { generateEnv, makeConfig, makeEnv, renderEnv, type } from "./index";
 
 const Schema = type({ value: "unknown" });
 
@@ -48,6 +48,29 @@ async function generate(
     options.flat ?? false,
   );
 }
+
+describe("renderEnv", () => {
+  test("returns generated artifacts without writing them", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-render-"));
+    const target = path.join(outputRoot, "nested/config.env");
+
+    const artifacts = renderEnv(createConfig("memory"), {
+      generatedAt: new Date("2026-01-02T03:04:05.000Z"),
+      outputRoot,
+      sourceModulePath: path.join(outputRoot, "test.env.ts"),
+    });
+
+    expect(artifacts).toEqual([
+      {
+        path: target,
+        content:
+          "# file generated on: 2026-01-02T03:04:05.000Z - do not edit all modification will be lost !\n\n" +
+          'VALUE="memory"\n',
+      },
+    ]);
+    expect(await Bun.file(target).exists()).toBe(false);
+  });
+});
 
 describe("generation destination safety", () => {
   test("writes nested destinations inside the output root", async () => {

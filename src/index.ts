@@ -490,42 +490,48 @@ export function getSchemaDescriptions(schema: {
   return descriptions;
 }
 
+export type RenderedEnvFile = Readonly<{
+  path: string;
+  content: string;
+}>;
+
+export type RenderEnvOptions = Readonly<{
+  /** Time included in generated file headers. Pass a fixed value for deterministic output. */
+  generatedAt: Date;
+  /** Root used to resolve and constrain every output path. */
+  outputRoot: string;
+  /** Source module that generated outputs must not overwrite. */
+  sourceModulePath?: string;
+  /** Indentation used by JavaScript and TypeScript serializers. */
+  fileIndent?: string;
+  /** Omit comments and headers from .env output. */
+  noEnvComments?: boolean;
+  /** Only render matching projects. */
+  projects?: readonly string[];
+  /** Place every output directly in the output root. */
+  flat?: boolean;
+}>;
+
 /**
- * Generates environment variable files based on configuration
- * @template T - Type of the environment object
- * @param dryRun - If true, only simulates file generation
- * @param _config - Environment configuration
- * @param fileIndent - Indentation string for generated files
- * @param modFIlename - Module filename
- * @param baseDir - Base directory for file generation
- * @param testWriter - Optional writer for testing (used instead of Bun.stdout in dry run)
- * @param noEnvComments - Whether to include comments in env files
- * @param _projects - Optional list of projects to filter
- * @param flat - Whether to flatten the output directory structure
+ * Renders environment configuration into memory without writing files.
  */
-export async function generateEnv<T extends ExportEnvSchema>(
-  dryRun: boolean,
-  envName: string,
+export function renderEnv<T extends ExportEnvSchema>(
   _config: Prettify<ExportEnv<T>>,
-  fileIndent: string,
-  modFIlename: string,
-  baseDir: string,
-  testWriter?: Writer,
-  noEnvComments = false,
-  _projects?: string[],
-  flat = false,
-) {
+  options: RenderEnvOptions,
+): readonly RenderedEnvFile[] {
+  const {
+    fileIndent = "",
+    flat = false,
+    generatedAt,
+    noEnvComments = false,
+    outputRoot: baseDir,
+    projects: _projects,
+    sourceModulePath: modFIlename,
+  } = options;
   const isProjectsFiltered = _projects && _projects.length > 0;
   const projects = new Set(_projects ?? []);
   const outputRoot = path.resolve(baseDir);
-  const sourceModulePath = path.resolve(modFIlename);
-  let sourceModuleExists = false;
-  try {
-    await lstat(sourceModulePath);
-    sourceModuleExists = true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  const sourceModulePath = modFIlename ? path.resolve(modFIlename) : undefined;
   const plannedFiles = new Map<string, string[]>();
   const descriptions = getSchemaDescriptions(_config.env.$schema);
 
@@ -605,17 +611,15 @@ export async function generateEnv<T extends ExportEnvSchema>(
 
       if (isOutsideOutputRoot) {
         throw new Error(
-          `in file "${modFIlename}" destination <${filename}> resolving to <${absPath}> must be inside the output root <${outputRoot}>`,
+          `in file "${modFIlename ?? "<unknown>"}" destination <${filename}> resolving to <${absPath}> must be inside the output root <${outputRoot}>`,
         );
       }
 
-      if (sourceModuleExists && absPath === sourceModulePath) {
+      if (sourceModulePath && absPath === sourceModulePath) {
         throw new Error(
           `output destination <${absPath}> must not overwrite its source module`,
         );
       }
-
-      await validateDestinationPath(outputRoot, absPath);
 
       if (plannedFiles.has(absPath)) {
         throw new Error(`duplicate output destination <${absPath}>`);
@@ -625,7 +629,7 @@ export async function generateEnv<T extends ExportEnvSchema>(
       plannedFiles.set(absPath, output);
 
       if (!noEnvComments) {
-        let header = `file generated on: ${new Date()} - do not edit all modification will be lost !\n`;
+        let header = `file generated on: ${generatedAt.toISOString()} - do not edit all modification will be lost !\n`;
 
         if (config.header) {
           header = `${header}\n${config.header}`;
@@ -761,10 +765,53 @@ export async function generateEnv<T extends ExportEnvSchema>(
     }
   }
 
+  return Array.from(plannedFiles, ([filePath, chunks]) => ({
+    path: filePath,
+    content: chunks.join(""),
+  }));
+}
+
+/**
+ * Generates environment variable files based on configuration.
+ */
+export async function generateEnv<T extends ExportEnvSchema>(
+  dryRun: boolean,
+  envName: string,
+  config: Prettify<ExportEnv<T>>,
+  fileIndent: string,
+  modFIlename: string,
+  baseDir: string,
+  testWriter?: Writer,
+  noEnvComments = false,
+  projects?: string[],
+  flat = false,
+) {
+  const outputRoot = path.resolve(baseDir);
+  let sourceModulePath: string | undefined;
+  try {
+    await lstat(modFIlename);
+    sourceModulePath = modFIlename;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const renderedFiles = renderEnv(config, {
+    fileIndent,
+    flat,
+    generatedAt: new Date(),
+    noEnvComments,
+    outputRoot,
+    projects,
+    sourceModulePath,
+  });
+
+  for (const renderedFile of renderedFiles) {
+    await validateDestinationPath(outputRoot, renderedFile.path);
+  }
+
   if (dryRun) {
-    for (const [absPath, chunks] of plannedFiles) {
-      console.log(`generating env file: ${envName} → ${absPath}`);
-      await (testWriter ?? Bun.stdout).write(chunks.join(""));
+    for (const renderedFile of renderedFiles) {
+      console.log(`generating env file: ${envName} → ${renderedFile.path}`);
+      await (testWriter ?? Bun.stdout).write(renderedFile.content);
     }
     return;
   }
@@ -777,7 +824,8 @@ export async function generateEnv<T extends ExportEnvSchema>(
   }> = [];
 
   try {
-    for (const [absPath, chunks] of plannedFiles) {
+    for (const renderedFile of renderedFiles) {
+      const absPath = renderedFile.path;
       console.log(`generating env file: ${envName} → ${absPath}`);
       await mkdir(path.dirname(absPath), { recursive: true });
       await validateDestinationPath(outputRoot, absPath);
@@ -786,7 +834,7 @@ export async function generateEnv<T extends ExportEnvSchema>(
         `.${path.basename(absPath)}.genenvs-${crypto.randomUUID()}.tmp`,
       );
       stagedFiles.push({ absPath, committed: false, tempPath });
-      await Bun.write(tempPath, chunks.join(""));
+      await Bun.write(tempPath, renderedFile.content);
     }
 
     for (const stagedFile of stagedFiles) {
@@ -838,14 +886,7 @@ export async function generateEnv<T extends ExportEnvSchema>(
  */
 const loadedEnvironmentConfigs = new Map<string, ExportEnv<ExportEnvSchema>>();
 
-export async function generateEnvByName(
-  dryRun: boolean,
-  envName: string,
-  baseDir: string,
-  noEnvComments: boolean,
-  projects?: string[],
-  flat = false,
-) {
+function validateEnvironmentName(envName: string): void {
   if (
     envName.length === 0 ||
     envName === "." ||
@@ -856,9 +897,19 @@ export async function generateEnvByName(
   ) {
     throw new Error(`invalid environment name: ${envName}`);
   }
+}
+
+async function loadEnvironmentConfig(
+  envName: string,
+  baseDir = process.cwd(),
+): Promise<{
+  config: ExportEnv<ExportEnvSchema>;
+  modulePath: string;
+}> {
+  validateEnvironmentName(envName);
 
   const modName = `${envName}.env.ts`;
-  const modPath = path.join(process.cwd(), modName);
+  const modPath = path.resolve(baseDir, modName);
   let envConfig = loadedEnvironmentConfigs.get(modPath);
   if (!envConfig) {
     const mod = await import(modPath);
@@ -882,14 +933,25 @@ export async function generateEnvByName(
     envConfig = snapshot;
   }
 
-  const absModFile = path.resolve(path.join(modPath));
+  return { config: envConfig, modulePath: modPath };
+}
+
+export async function generateEnvByName(
+  dryRun: boolean,
+  envName: string,
+  baseDir: string,
+  noEnvComments: boolean,
+  projects?: string[],
+  flat = false,
+) {
+  const { config, modulePath } = await loadEnvironmentConfig(envName);
 
   return await generateEnv(
     dryRun,
     envName,
-    envConfig,
+    config,
     "  ",
-    absModFile,
+    modulePath,
     baseDir,
     undefined,
     noEnvComments,
@@ -915,8 +977,56 @@ type CliCommand =
       args: string[];
     }
   | { name: "help"; description: string; options: CliOptions; args: string[] }
+  | { name: "check"; description: string; options: CliOptions; args: string[] }
   | { name: "list"; description: string; options: CliOptions; args: string[] }
   | { name: "init"; description: string; options: CliOptions; args: string[] };
+
+async function checkEnvironments(
+  baseDir: string,
+  projects?: readonly string[],
+): Promise<void> {
+  const glob = new Glob("*.env.ts");
+  const environmentNames: string[] = [];
+  for await (const file of glob.scan(baseDir)) {
+    environmentNames.push(file.replace(/\.env\.ts$/, ""));
+  }
+  environmentNames.sort((a, b) => a.localeCompare(b));
+
+  if (environmentNames.length === 0) {
+    throw new Error(`No environment files found in ${baseDir}`);
+  }
+
+  for (const envName of environmentNames) {
+    let loaded: Awaited<ReturnType<typeof loadEnvironmentConfig>>;
+    try {
+      loaded = await loadEnvironmentConfig(envName, baseDir);
+    } catch {
+      throw new Error(`${envName}: environment module could not be loaded`);
+    }
+
+    try {
+      const renderedFiles = renderEnv(loaded.config, {
+        fileIndent: "  ",
+        generatedAt: new Date(0),
+        outputRoot: baseDir,
+        projects,
+        sourceModulePath: loaded.modulePath,
+      });
+      for (const renderedFile of renderedFiles) {
+        await validateDestinationPath(baseDir, renderedFile.path);
+      }
+    } catch (error) {
+      throw new Error(
+        `${envName}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    console.log(`✓ ${envName}`);
+  }
+
+  console.log(
+    `Checked ${environmentNames.length} environment${environmentNames.length === 1 ? "" : "s"}`,
+  );
+}
 
 async function printProjects(baseDir: string) {
   // list all files in the baseDir with pattern *.env.ts
@@ -988,6 +1098,7 @@ Usage:
 
 Commands:
   generate <env-name>    Generate environment configuration files
+  check                  Validate all environment configurations
   init                   Initialize example environment files
   list                   List available projects
   help                   Show this help message
@@ -1003,6 +1114,7 @@ Options:
 Examples:
   genenvs init                          Initialize example environment files
   genenvs generate local                Generate local environment config
+  genenvs check                         Validate every environment
   genenvs generate prod --dry-run       Preview prod environment config
   genenvs generate local --cwd ./project Generate from specific directory
   genenvs generate local --rebase ./output  Generate files in output directory
@@ -1080,6 +1192,16 @@ function parseCliArgs(args: string[]): CliCommand {
         description: "Generate environment configuration",
         options,
         args: parsedArgs,
+      };
+    case "check":
+      if (parsedArgs.length !== 0) {
+        throw new Error("check command requires no arguments");
+      }
+      return {
+        name: "check",
+        description: "Validate all environment configurations",
+        options,
+        args: [],
       };
     case "list":
       // require no args
@@ -1406,6 +1528,9 @@ async function runCli() {
             command.options.flat,
           );
         }
+        break;
+      case "check":
+        await checkEnvironments(process.cwd(), command.options.projects);
         break;
       case "list":
         printProjects(process.cwd());

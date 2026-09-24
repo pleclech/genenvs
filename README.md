@@ -245,8 +245,27 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
 
 - `makeEnv(schema, baseEnv?, overrides?)`: Creates an environment configuration object with type-safe validation
 - `makeConfig(env, options)`: Defines how and where to export configuration files
+- `renderEnv(config, options)`: Validates and renders ordered `{ path, content }` artifacts without writing files
 - `type(definition)`: Defines schema types using arktype syntax (imported from `arktype`)
 - `envVar(name, default?)`: References environment variables with optional defaults
+
+Use `renderEnv` when another adapter will deliver the configuration, such as an
+HTTP response, container integration, or deployment manifest:
+
+```typescript
+const artifacts = renderEnv(config, {
+    generatedAt: new Date(),
+    outputRoot: "/virtual/output",
+    noEnvComments: true,
+});
+
+for (const artifact of artifacts) {
+    console.log(artifact.path, artifact.content);
+}
+```
+
+Rendering performs no filesystem writes. `generatedAt` is explicit so callers
+can pass a fixed date when deterministic output is required.
 
 ### Export Options
 
@@ -271,6 +290,9 @@ genenvs help
 # Generate configuration
 genenvs generate <env-name>
 
+# Validate every environment without writing files
+genenvs check
+
 # Options
 genenvs generate dev --dry-run             # Preview changes
 genenvs generate prod --cwd ./             # Change working directory
@@ -278,6 +300,7 @@ genenvs generate dev --rebase ./output     # Generate below ./output/.envs
 genenvs generate dev --rebase ./out --flat # Generate directly below ./out
 genenvs generate dev --project api,web     # Generate only specific projects
 genenvs generate dev --no-env-comments     # Generate without .env comments
+genenvs check --project api,web             # Validate selected projects in every environment
 ```
 
 ### CLI Options
@@ -290,6 +313,12 @@ genenvs generate dev --no-env-comments     # Generate without .env comments
 - `--no-env-comments`: Generate .env files without comments or headers
 
 `genenvs init --dry-run` reports the examples directory without creating it. Initialization fails without replacing anything when any destination file already exists.
+
+`genenvs check` discovers every `*.env.ts` file in the working directory and
+validates its schema, project selection, serializers, output paths, and existing
+destination types. It prints environment names but never rendered values or
+writes generated files. Errors thrown while importing an environment are
+suppressed because module error messages may contain secrets.
 
 ### CLI Directory Handling
 

@@ -111,6 +111,7 @@ assert((cliStat.mode & 0o111) !== 0, "Packed CLI is not executable");
 const help = await run([packedCli, "help"], temporaryDir);
 assert(help.exitCode === 0, `Packed CLI failed:\n${help.stderr}`);
 assert(help.stdout.includes("genenvs [command]"), "Packed CLI help is invalid");
+assert(help.stdout.includes("check"), "Packed CLI check command is missing");
 
 const consumerDir = path.join(temporaryDir, "consumer");
 const installedPackage = path.join(consumerDir, "node_modules/@atoc/genenvs");
@@ -119,7 +120,7 @@ await symlink(packedPackage, installedPackage, "dir");
 await writeFile(
   path.join(consumerDir, "smoke.ts"),
   `
-import { generateEnv, makeConfig, makeEnv, type } from "@atoc/genenvs";
+import { generateEnv, makeConfig, makeEnv, renderEnv, type } from "@atoc/genenvs";
 
 const Schema = type({ value: "string" });
 const env = makeEnv(Schema, { value: "consumer" });
@@ -128,6 +129,14 @@ const config = makeConfig(env, {
   dirs: ["."],
   keys: [".value"],
 });
+const rendered = renderEnv(config, {
+  generatedAt: new Date("2026-01-02T03:04:05.000Z"),
+  noEnvComments: true,
+  outputRoot: ".",
+});
+if (rendered.length !== 1 || Bun.YAML.parse(rendered[0].content).value !== "consumer") {
+  throw new Error("consumer rendering failed");
+}
 let output = "";
 await generateEnv(true, "consumer", config, "", import.meta.path, ".", {
   write(chunk) {

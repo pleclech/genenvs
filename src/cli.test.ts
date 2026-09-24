@@ -102,10 +102,77 @@ beforeAll(async () => {
 }, 30_000);
 
 describe("built CLI", () => {
+  test("check validates every environment without exposing or writing values", async () => {
+    const projectDir = await createProject();
+
+    const result = await runCli([
+      "check",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+    ]);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("✓ dev");
+    expect(result.stdout).not.toContain("example");
+    expect(result.stderr).toBe("");
+    expect(
+      await Bun.file(path.join(projectDir, "api/config.env")).exists(),
+    ).toBe(false);
+  });
+
+  test("check identifies an invalid environment without exposing its values", async () => {
+    const projectDir = await createProject();
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "broken.env.ts"),
+      `
+import { makeConfig, makeEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({ value: "string" });
+export const config = makeConfig(makeEnv(Schema, { value: "private-value" }), {
+  file: "invalid.ext",
+  dirs: ["."],
+  keys: [".value"],
+});
+`,
+    );
+
+    const result = await runCli(["check", "--cwd", projectDir]);
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("broken: unknown extension .ext");
+    expect(result.stdout).not.toContain("private-value");
+    expect(result.stderr).not.toContain("private-value");
+    expect(await Bun.file(path.join(projectDir, "invalid.ext")).exists()).toBe(
+      false,
+    );
+  });
+
+  test("check does not echo errors thrown while loading an environment", async () => {
+    const projectDir = await mkdtemp(
+      path.join(tmpdir(), "genenvs-check-load-"),
+    );
+    await writeFile(
+      path.join(projectDir, "broken.env.ts"),
+      'throw new Error("private-value");',
+    );
+
+    const result = await runCli(["check", "--cwd", projectDir]);
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain(
+      "broken: environment module could not be loaded",
+    );
+    expect(result.stdout).not.toContain("private-value");
+    expect(result.stderr).not.toContain("private-value");
+  });
+
   test("help, list, and initialization work", async () => {
     const help = await runCli(["help"]);
     expect(help.exitCode).toBe(0);
     expect(help.stdout).toContain("genenvs [command]");
+    expect(help.stdout).toContain("check");
 
     const projectDir = await createProject();
     const list = await runCli(["list", "--cwd", projectDir]);
