@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { generateEnv, makeConfig, makeEnv, type } from "./index";
@@ -76,6 +83,56 @@ describe("generation destination safety", () => {
     }
   });
 
+  test("rejects symlink destinations that escape the output root", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-symlink-root-"));
+    const outsideRoot = await mkdtemp(joinTmp("genenvs-symlink-outside-"));
+    const outsideTarget = path.join(outsideRoot, "config.env");
+    await writeFile(outsideTarget, "keep me");
+    await symlink(outsideTarget, path.join(outputRoot, "config.env"));
+
+    await expect(
+      generate(outputRoot, createConfig("unsafe", { dirs: ["."] })),
+    ).rejects.toThrow(/symbolic link/i);
+    expect(await readFile(outsideTarget, "utf8")).toBe("keep me");
+  });
+
+  test("rejects overwriting the environment source module", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-source-root-"));
+    const sourceModule = path.join(outputRoot, "test.env.ts");
+    await writeFile(sourceModule, "export const config = 'keep me';");
+
+    await expect(
+      generate(
+        outputRoot,
+        createConfig("unsafe", { file: "test.env.ts", dirs: ["."] }),
+      ),
+    ).rejects.toThrow(/source module/i);
+    expect(await readFile(sourceModule, "utf8")).toBe(
+      "export const config = 'keep me';",
+    );
+  });
+
+  test("rejects duplicate destinations created by flat output", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-flat-collision-"));
+    const config = createConfig("first", {
+      file: "config.js",
+      dirs: ["api"],
+    });
+    config.paths.push(
+      ...createConfig("second", {
+        file: "config.js",
+        dirs: ["web"],
+      }).paths,
+    );
+
+    await expect(generate(outputRoot, config, { flat: true })).rejects.toThrow(
+      /duplicate output destination/i,
+    );
+    expect(await Bun.file(path.join(outputRoot, "config.js")).exists()).toBe(
+      false,
+    );
+  });
+
   test("keeps rebased and flat destinations inside their effective roots", async () => {
     const parent = await mkdtemp(joinTmp("genenvs-rebase-"));
     const nestedRoot = path.join(parent, "nested-root");
@@ -135,6 +192,87 @@ describe("generation destination safety", () => {
       false,
     );
   });
+
+  test("rejects invalid target types before replacing earlier files", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-target-types-"));
+    const firstTarget = path.join(outputRoot, "first.env");
+    await writeFile(firstTarget, "keep me");
+    await mkdir(path.join(outputRoot, "bad.env"));
+
+    const config = createConfig("replacement", {
+      file: "first.env",
+      dirs: ["."],
+    });
+    config.paths.push(
+      ...createConfig("unsafe", { file: "bad.env", dirs: ["."] }).paths,
+    );
+
+    await expect(generate(outputRoot, config)).rejects.toThrow(/regular file/i);
+    expect(await readFile(firstTarget, "utf8")).toBe("keep me");
+  });
+
+  test("stages every output before replacing existing files", async () => {
+    if (process.platform === "win32") return;
+
+    const outputRoot = await mkdtemp(joinTmp("genenvs-write-failure-"));
+    const firstTarget = path.join(outputRoot, "first.env");
+    const restrictedDir = path.join(outputRoot, "restricted");
+    await writeFile(firstTarget, "keep me");
+    await mkdir(restrictedDir);
+    await chmod(restrictedDir, 0o500);
+
+    const config = createConfig("replacement", {
+      file: "first.env",
+      dirs: ["."],
+    });
+    config.paths.push(
+      ...createConfig("unwritable", {
+        file: "second.env",
+        dirs: ["restricted"],
+      }).paths,
+    );
+
+    await expect(generate(outputRoot, config)).rejects.toThrow();
+    expect(await readFile(firstTarget, "utf8")).toBe("keep me");
+    await chmod(restrictedDir, 0o700);
+  });
+
+  test("rejects prototype-control segments without polluting globals", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-prototype-path-"));
+    const value = Object.create(null) as Record<string, unknown>;
+    value.__proto__ = { polluted: "yes" };
+    const config = createConfig(value, {
+      file: "config.js",
+      dirs: ["."],
+      keys: [".value.__proto__.polluted"],
+    });
+
+    await expect(generate(outputRoot, config)).rejects.toThrow(
+      /unsafe path segment.*__proto__/i,
+    );
+    expect(
+      (Object.prototype as { polluted?: string }).polluted,
+    ).toBeUndefined();
+  });
+
+  test.each(["js", "yaml", "env"])(
+    "rejects unsupported bigint values in %s output",
+    async (extension) => {
+      const outputRoot = await mkdtemp(joinTmp("genenvs-unsupported-value-"));
+      const target = path.join(outputRoot, `config.${extension}`);
+
+      await expect(
+        generate(
+          outputRoot,
+          createConfig(42n, {
+            file: `config.${extension}`,
+            dirs: ["."],
+          }),
+        ),
+      ).rejects.toThrow(/unsupported .* value.*bigint/i);
+      expect(await Bun.file(target).exists()).toBe(false);
+    },
+  );
 
   test("missing selections and unsupported values do not truncate targets", async () => {
     const outputRoot = await mkdtemp(joinTmp("genenvs-values-"));

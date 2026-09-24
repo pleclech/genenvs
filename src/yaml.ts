@@ -160,7 +160,7 @@ function convertYamlValue(
     );
   }
 
-  return [`${currentIndent}null`];
+  throw new Error(`Unsupported YAML value: ${typeof value} is not supported`);
 }
 
 /**

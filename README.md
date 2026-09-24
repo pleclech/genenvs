@@ -237,7 +237,7 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
     └── app.config.js
 ```
 
-> **Note**: `file` and `dirs` must be relative paths contained by the effective output root. Absolute paths and traversal outside that root are rejected. `--rebase` writes preserved directory structures below `<path>/.envs`; `--flat` writes directly below `<path>`.
+> **Note**: `file` and `dirs` must be relative paths contained by the effective output root. Absolute paths, symbolic-link escapes, traversal outside that root, source-module overwrites, and duplicate destinations are rejected. `--rebase` writes preserved directory structures below `<path>/.envs`; `--flat` writes directly below `<path>` and therefore requires unique output basenames.
 
 ## API Reference
 
@@ -258,7 +258,7 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
 - `project`: Optional project name used by CLI filtering
 - `prefix`: Optional prefix for flattened `.env` variable names
 
-Generated JavaScript and TypeScript are importable modules; TypeScript output uses a const assertion. YAML and TOML use standards-compliant syntax, and TOML rejects null or undefined values because TOML has no null type. In `.env` output, arrays and leaf objects use JSON text, nested objects are flattened, and nullish values are represented as the string `null`.
+Generated JavaScript and TypeScript are importable modules; TypeScript output uses a const assertion. YAML and TOML use standards-compliant syntax, and TOML rejects null or undefined values because TOML has no null type. Unsupported runtime values are rejected instead of being converted silently. In `.env` output, arrays and leaf objects use JSON text, nested objects are flattened, nullish values are represented as the string `null`, and colliding flattened variable names are rejected.
 
 ## CLI Usage
 
@@ -288,6 +288,8 @@ genenvs generate dev --no-env-comments     # Generate without .env comments
 - `--flat`: Generate all files in the root of the output directory (requires --rebase)
 - `--project <name>`: Project name(s) to filter environment files (comma-separated for multiple)
 - `--no-env-comments`: Generate .env files without comments or headers
+
+`genenvs init --dry-run` reports the examples directory without creating it. Initialization fails without replacing anything when any destination file already exists.
 
 ### CLI Directory Handling
 

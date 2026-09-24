@@ -49,13 +49,13 @@ function serializeEnvValue(value: unknown): string {
     }
     return quoteEnvString(jsonStr);
   }
-  return "null";
+  throw new Error(`Unsupported ENV value: ${typeof value} is not supported`);
 }
 
 function flattenObject(
   obj: Record<string, unknown>,
   parentKey = "",
-  result: Record<string, unknown> = {},
+  result: Record<string, unknown> = Object.create(null),
 ): Record<string, unknown> {
   for (const [key, value] of Object.entries(obj)) {
     const newKey = parentKey ? `${parentKey}_${key}` : key;
@@ -63,11 +63,17 @@ function flattenObject(
     if (value && typeof value === "object" && !Array.isArray(value)) {
       const entries = Object.entries(value);
       if (entries.length === 0) {
+        if (Object.hasOwn(result, newKey)) {
+          throw new Error(`duplicate ENV key <${newKey.toUpperCase()}>`);
+        }
         result[newKey] = value;
       } else {
         flattenObject(value as Record<string, unknown>, newKey, result);
       }
     } else {
+      if (Object.hasOwn(result, newKey)) {
+        throw new Error(`duplicate ENV key <${newKey.toUpperCase()}>`);
+      }
       result[newKey] = value;
     }
   }
@@ -107,10 +113,17 @@ export function serializeEnvObject(
   entries: [string, unknown][],
   options: SerializeOptions,
 ): string {
-  const obj = Object.fromEntries(entries);
+  const obj = Object.create(null) as Record<string, unknown>;
+  for (const [key, value] of entries) {
+    if (Object.hasOwn(obj, key)) {
+      throw new Error(`duplicate ENV key <${key.toUpperCase()}>`);
+    }
+    obj[key] = value;
+  }
   const flattened = flattenObject(obj);
   const lines: string[] = [];
   const descriptions = options.descriptions;
+  const emittedKeys = new Set<string>();
 
   for (const [key, value] of Object.entries(flattened)) {
     const prefix = options.prefix ? `${options.prefix}_` : "";
@@ -120,9 +133,12 @@ export function serializeEnvObject(
       const { description } = descriptions?.[path] ?? {};
       comment = description ? `${formatEnvComment(description)}\n` : "";
     }
-    lines.push(
-      `${comment}${prefix}${key.toUpperCase()}=${serializeEnvValue(value)}`,
-    );
+    const emittedKey = `${prefix}${key.toUpperCase()}`;
+    if (emittedKeys.has(emittedKey)) {
+      throw new Error(`duplicate ENV key <${emittedKey}>`);
+    }
+    emittedKeys.add(emittedKey);
+    lines.push(`${comment}${emittedKey}=${serializeEnvValue(value)}`);
   }
 
   return lines.join("\n");

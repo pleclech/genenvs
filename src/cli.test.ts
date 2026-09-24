@@ -1,5 +1,12 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -92,7 +99,7 @@ beforeAll(async () => {
   if (result.exitCode !== 0) {
     throw new Error(`Unable to build CLI:\n${result.stdout}\n${result.stderr}`);
   }
-});
+}, 30_000);
 
 describe("built CLI", () => {
   test("help, list, and initialization work", async () => {
@@ -298,5 +305,156 @@ export const config = makeConfig(
     expect(broken.exitCode).not.toBe(0);
     expect(broken.stderr).toContain("unknown extension .ext");
     expect(await pathExists(brokenRoot)).toBe(false);
+  });
+
+  test("environment names cannot load modules outside --cwd", async () => {
+    const parentDir = await mkdtemp(
+      path.join(tmpdir(), "genenvs-module-root-"),
+    );
+    const projectDir = path.join(parentDir, "project");
+    await mkdir(projectDir);
+    await Bun.write(
+      path.join(parentDir, "outside.env.ts"),
+      `
+import { makeConfig, makeEnv, type } from ${JSON.stringify(pathToFileURL(CLI_ENTRY).href)};
+const Schema = type({ value: "string" });
+export const config = makeConfig(makeEnv(Schema, { value: "outside" }), {
+  file: "escaped.env",
+  dirs: ["."],
+  keys: [".value"],
+});
+`,
+    );
+    await Bun.write(path.join(projectDir, ".keep"), "");
+
+    const result = await runCli(
+      ["generate", "../outside", "--cwd", projectDir, "--no-env-comments"],
+      parentDir,
+    );
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("invalid environment name");
+    expect(await pathExists(path.join(projectDir, "escaped.env"))).toBe(false);
+  });
+
+  test("repeated API generation keeps each selected environment stable", async () => {
+    const projectDir = await mkdtemp(
+      path.join(tmpdir(), "genenvs-module-cache-"),
+    );
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "base.env.ts"),
+      `
+import { makeConfig, makeEnv, type } from ${JSON.stringify(packageUrl)};
+export const Schema = type({ value: "string" });
+export const baseEnv = makeEnv(Schema, { value: "base" });
+export const config = makeConfig(baseEnv, {
+  file: "value.env",
+  dirs: ["."],
+  keys: [".value"],
+});
+`,
+    );
+    for (const name of ["local", "prod"]) {
+      await writeFile(
+        path.join(projectDir, `${name}.env.ts`),
+        `
+import { makeEnv } from ${JSON.stringify(packageUrl)};
+import { Schema, baseEnv, config } from "./base.env.ts";
+config.setEnv(makeEnv(Schema, baseEnv, { value: ${JSON.stringify(name)} }));
+export { config };
+`,
+      );
+    }
+    const runner = path.join(projectDir, "runner.ts");
+    await writeFile(
+      runner,
+      `
+import path from "node:path";
+import { generateEnvByName } from ${JSON.stringify(packageUrl)};
+process.chdir(${JSON.stringify(projectDir)});
+for (const [index, name] of ["local", "prod", "local"].entries()) {
+  await generateEnvByName(false, name, path.join(process.cwd(), String(index)), true);
+}
+`,
+    );
+
+    const result = await run([process.execPath, runner], projectDir);
+    expect(result.exitCode).toBe(0);
+    expect(await readFile(path.join(projectDir, "0/value.env"), "utf8")).toBe(
+      'VALUE="local"\n',
+    );
+    expect(await readFile(path.join(projectDir, "1/value.env"), "utf8")).toBe(
+      'VALUE="prod"\n',
+    );
+    expect(await readFile(path.join(projectDir, "2/value.env"), "utf8")).toBe(
+      'VALUE="local"\n',
+    );
+  });
+
+  test("init dry-run reports without creating files", async () => {
+    const initRoot = await mkdtemp(path.join(tmpdir(), "genenvs-init-dry-"));
+
+    const result = await runCli(["init", "--cwd", initRoot, "--dry-run"]);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("Would create");
+    expect(await pathExists(path.join(initRoot, "env-examples"))).toBe(false);
+  });
+
+  test("init preserves every existing destination", async () => {
+    const initRoot = await mkdtemp(
+      path.join(tmpdir(), "genenvs-init-existing-"),
+    );
+    const examplesDir = path.join(initRoot, "env-examples");
+    await mkdir(examplesDir);
+    const readme = path.join(examplesDir, "README.md");
+    await writeFile(readme, "user documentation");
+
+    const result = await runCli(["init", "--cwd", initRoot]);
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("already exists");
+    expect(await readFile(readme, "utf8")).toBe("user documentation");
+    expect(await pathExists(path.join(examplesDir, "base.env.ts"))).toBe(false);
+  });
+
+  test("list preserves project names that match object prototype keys", async () => {
+    const projectDir = await mkdtemp(
+      path.join(tmpdir(), "genenvs-project-name-"),
+    );
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "dev.env.ts"),
+      `
+import { makeConfig, makeEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({ value: "string" });
+export const config = makeConfig(makeEnv(Schema, { value: "safe" }), {
+  project: "__proto__",
+  file: "config.env",
+  dirs: ["."],
+  keys: [".value"],
+});
+`,
+    );
+
+    const result = await runCli(["list", "--cwd", projectDir]);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("__proto__:");
+  });
+
+  test("init rejects a symlinked examples directory", async () => {
+    const initRoot = await mkdtemp(path.join(tmpdir(), "genenvs-init-link-"));
+    const outsideRoot = await mkdtemp(
+      path.join(tmpdir(), "genenvs-init-link-outside-"),
+    );
+    await symlink(outsideRoot, path.join(initRoot, "env-examples"));
+
+    const result = await runCli(["init", "--cwd", initRoot]);
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("symbolic link");
+    expect(await pathExists(path.join(outsideRoot, "base.env.ts"))).toBe(false);
   });
 });

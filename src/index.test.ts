@@ -82,6 +82,10 @@ describe("makeEnv", () => {
     expect(overrides).toEqual(originalOverrides);
     expect(merged.nested.value).toBe("override");
     expect(merged.values).toEqual([3]);
+    expect(merged.values).not.toBe(overrides.values);
+
+    merged.values.push(4);
+    expect(overrides.values).toEqual([3]);
 
     const LooseSchema = type({ value: "string" });
     const StrictSchema = type({ value: "string >= 4" });

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { mkdir, stat } from "node:fs/promises";
+import { lstat, mkdir, rename, rm, stat } from "node:fs/promises";
 
 import path from "node:path";
 import { ArkErrors } from "arktype";
@@ -246,7 +246,7 @@ export function makeEnv<T extends Record<string, unknown>>(
   for (const b of rest) {
     _.mergeWith(tmp, b, (_a, b) => {
       if (_.isArray(b)) {
-        return b;
+        return _.cloneDeep(b);
       }
     });
   }
@@ -297,7 +297,7 @@ function getValueFromPath(o: unknown, paths: string[]): unknown {
   while (paths.length > 0) {
     const path = paths.shift();
     if (path === "" || path === undefined) continue;
-    if (p instanceof Object && path in p) {
+    if (p instanceof Object && Object.hasOwn(p, path)) {
       p = (p as { [key: string]: unknown })[path];
       continue;
     }
@@ -395,6 +395,40 @@ interface Writer {
   write(chunk: string): boolean | number | Promise<number>;
 }
 
+async function validateDestinationPath(
+  outputRoot: string,
+  destination: string,
+): Promise<void> {
+  const relativePath = path.relative(outputRoot, destination);
+  let currentPath = outputRoot;
+
+  for (const segment of relativePath.split(path.sep)) {
+    if (!segment) continue;
+    currentPath = path.join(currentPath, segment);
+    try {
+      const destinationStat = await lstat(currentPath);
+      if (destinationStat.isSymbolicLink()) {
+        throw new Error(
+          `output destination <${destination}> contains symbolic link <${currentPath}>`,
+        );
+      }
+      if (currentPath === destination && !destinationStat.isFile()) {
+        throw new Error(
+          `output destination <${destination}> must be a regular file`,
+        );
+      }
+      if (currentPath !== destination && !destinationStat.isDirectory()) {
+        throw new Error(
+          `output destination parent <${currentPath}> must be a directory`,
+        );
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+  }
+}
+
 function escapeCommentControlCharacters(value: string): string {
   return Array.from(value, (character) => {
     const code = character.charCodeAt(0);
@@ -484,6 +518,14 @@ export async function generateEnv<T extends ExportEnvSchema>(
   const isProjectsFiltered = _projects && _projects.length > 0;
   const projects = new Set(_projects ?? []);
   const outputRoot = path.resolve(baseDir);
+  const sourceModulePath = path.resolve(modFIlename);
+  let sourceModuleExists = false;
+  try {
+    await lstat(sourceModulePath);
+    sourceModuleExists = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   const plannedFiles = new Map<string, string[]>();
   const descriptions = getSchemaDescriptions(_config.env.$schema);
 
@@ -567,31 +609,41 @@ export async function generateEnv<T extends ExportEnvSchema>(
         );
       }
 
-      let output = plannedFiles.get(absPath);
-      if (!output) {
-        output = [];
-        plannedFiles.set(absPath, output);
+      if (sourceModuleExists && absPath === sourceModulePath) {
+        throw new Error(
+          `output destination <${absPath}> must not overwrite its source module`,
+        );
+      }
 
-        if (!noEnvComments) {
-          let header = `file generated on: ${new Date()} - do not edit all modification will be lost !\n`;
+      await validateDestinationPath(outputRoot, absPath);
 
-          if (config.header) {
-            header = `${header}\n${config.header}`;
-          }
-          const tmp = header.split(/\r\n|[\n\r\u2028\u2029]/);
-          for (let line of tmp) {
-            line = line.trimEnd();
-            if (line === "") {
-              output.push("\n");
-            } else {
-              const safeLine = escapeCommentControlCharacters(line);
-              output.push(`${commentPrefix}${safeLine}\n`);
-            }
+      if (plannedFiles.has(absPath)) {
+        throw new Error(`duplicate output destination <${absPath}>`);
+      }
+
+      const output: string[] = [];
+      plannedFiles.set(absPath, output);
+
+      if (!noEnvComments) {
+        let header = `file generated on: ${new Date()} - do not edit all modification will be lost !\n`;
+
+        if (config.header) {
+          header = `${header}\n${config.header}`;
+        }
+        const tmp = header.split(/\r\n|[\n\r\u2028\u2029]/);
+        for (let line of tmp) {
+          line = line.trimEnd();
+          if (line === "") {
+            output.push("\n");
+          } else {
+            const safeLine = escapeCommentControlCharacters(line);
+            output.push(`${commentPrefix}${safeLine}\n`);
           }
         }
       }
 
       let jsObject: Record<string, unknown> | null = null;
+      const envEntries: [string, unknown][] = [];
       let yamlObject: Record<string, unknown> | null = null;
       let tomlObject: Record<string, unknown> | null = null;
 
@@ -599,6 +651,14 @@ export async function generateEnv<T extends ExportEnvSchema>(
         const objPaths = key.split(".");
         // Remove empty segments (from leading/trailing dots)
         const cleanPaths = objPaths.filter((p) => p !== "");
+        const unsafePathSegment = cleanPaths.find((segment) =>
+          ["__proto__", "constructor", "prototype"].includes(segment),
+        );
+        if (unsafePathSegment) {
+          throw new Error(
+            `unsafe path segment <${unsafePathSegment}> in export key <${key}>`,
+          );
+        }
         const value = getValueFromPath(_config.env, [...cleanPaths]);
         switch (fileType) {
           case "JS":
@@ -619,21 +679,7 @@ export async function generateEnv<T extends ExportEnvSchema>(
             }
             break;
           case "ENV":
-            {
-              // For ENV format, we need to handle nested objects differently
-              // We want to flatten the object structure into environment variables
-              const envValue = serializeEnvObject(
-                [[cleanPaths.join("_"), value]],
-                {
-                  format: "ENV",
-                  indent: "",
-                  prefix: config.prefix,
-                  descriptions,
-                  noComments: noEnvComments,
-                },
-              );
-              output.push(envValue, "\n");
-            }
+            envEntries.push([cleanPaths.join("_"), value]);
             break;
           case "YAML":
             {
@@ -679,6 +725,17 @@ export async function generateEnv<T extends ExportEnvSchema>(
         }
       }
 
+      if (envEntries.length > 0) {
+        const serialized = serializeEnvObject(envEntries, {
+          format: "ENV",
+          indent: "",
+          prefix: config.prefix,
+          descriptions,
+          noComments: noEnvComments,
+        });
+        output.push(serialized, "\n");
+      }
+
       if (yamlObject) {
         const serialized = serializeObject(yamlObject, {
           format: "YAML",
@@ -704,18 +761,70 @@ export async function generateEnv<T extends ExportEnvSchema>(
     }
   }
 
-  for (const [absPath, chunks] of plannedFiles) {
-    const output = chunks.join("");
-    console.log(`generating env file: ${envName} → ${absPath}`);
+  if (dryRun) {
+    for (const [absPath, chunks] of plannedFiles) {
+      console.log(`generating env file: ${envName} → ${absPath}`);
+      await (testWriter ?? Bun.stdout).write(chunks.join(""));
+    }
+    return;
+  }
 
-    if (dryRun) {
-      await (testWriter ?? Bun.stdout).write(output);
-      continue;
+  const stagedFiles: Array<{
+    absPath: string;
+    backupPath?: string;
+    committed: boolean;
+    tempPath: string;
+  }> = [];
+
+  try {
+    for (const [absPath, chunks] of plannedFiles) {
+      console.log(`generating env file: ${envName} → ${absPath}`);
+      await mkdir(path.dirname(absPath), { recursive: true });
+      await validateDestinationPath(outputRoot, absPath);
+      const tempPath = path.join(
+        path.dirname(absPath),
+        `.${path.basename(absPath)}.genenvs-${crypto.randomUUID()}.tmp`,
+      );
+      stagedFiles.push({ absPath, committed: false, tempPath });
+      await Bun.write(tempPath, chunks.join(""));
     }
 
-    await mkdir(path.dirname(absPath), { recursive: true });
-    await Bun.write(absPath, output);
+    for (const stagedFile of stagedFiles) {
+      await validateDestinationPath(outputRoot, stagedFile.absPath);
+      try {
+        const targetStat = await lstat(stagedFile.absPath);
+        if (!targetStat.isFile()) {
+          throw new Error(
+            `output destination <${stagedFile.absPath}> must be a regular file`,
+          );
+        }
+        stagedFile.backupPath = `${stagedFile.absPath}.genenvs-${crypto.randomUUID()}.bak`;
+        await rename(stagedFile.absPath, stagedFile.backupPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+
+      await rename(stagedFile.tempPath, stagedFile.absPath);
+      stagedFile.committed = true;
+    }
+  } catch (error) {
+    for (const stagedFile of stagedFiles.toReversed()) {
+      if (stagedFile.committed) {
+        await rm(stagedFile.absPath, { force: true });
+      }
+      if (stagedFile.backupPath) {
+        await rename(stagedFile.backupPath, stagedFile.absPath);
+      }
+      await rm(stagedFile.tempPath, { force: true });
+    }
+    throw error;
   }
+
+  await Promise.allSettled(
+    stagedFiles.map(({ backupPath }) =>
+      backupPath ? rm(backupPath, { force: true }) : Promise.resolve(),
+    ),
+  );
 }
 
 /**
@@ -727,6 +836,8 @@ export async function generateEnv<T extends ExportEnvSchema>(
  * @param projects - Optional list of projects to filter
  * @param flat - Whether to flatten the output directory structure
  */
+const loadedEnvironmentConfigs = new Map<string, ExportEnv<ExportEnvSchema>>();
+
 export async function generateEnvByName(
   dryRun: boolean,
   envName: string,
@@ -735,12 +846,40 @@ export async function generateEnvByName(
   projects?: string[],
   flat = false,
 ) {
+  if (
+    envName.length === 0 ||
+    envName === "." ||
+    envName === ".." ||
+    envName.includes("/") ||
+    envName.includes("\\") ||
+    envName.includes("\0")
+  ) {
+    throw new Error(`invalid environment name: ${envName}`);
+  }
+
   const modName = `${envName}.env.ts`;
   const modPath = path.join(process.cwd(), modName);
-  const mod = await import(modPath);
-  const envConfig = mod.config;
+  let envConfig = loadedEnvironmentConfigs.get(modPath);
   if (!envConfig) {
-    throw new Error(`No config found for ${envName}`);
+    const mod = await import(modPath);
+    const importedConfig = mod.config as ExportEnv<ExportEnvSchema> | undefined;
+    if (!importedConfig) {
+      throw new Error(`No config found for ${envName}`);
+    }
+
+    const snapshot = {
+      env: importedConfig.env,
+      paths: importedConfig.paths.map((config) => ({
+        ...config,
+        dirs: [...config.dirs],
+        keys: [...config.keys],
+      })),
+      setEnv(env: ExportEnvSchema) {
+        snapshot.env = env;
+      },
+    } satisfies ExportEnv<ExportEnvSchema>;
+    loadedEnvironmentConfigs.set(modPath, snapshot);
+    envConfig = snapshot;
   }
 
   const absModFile = path.resolve(path.join(modPath));
@@ -748,7 +887,7 @@ export async function generateEnvByName(
   return await generateEnv(
     dryRun,
     envName,
-    mod.config,
+    envConfig,
     "  ",
     absModFile,
     baseDir,
@@ -782,7 +921,7 @@ type CliCommand =
 async function printProjects(baseDir: string) {
   // list all files in the baseDir with pattern *.env.ts
   const glob = new Glob("*.env.ts");
-  const projects = {} as Record<
+  const projects = Object.create(null) as Record<
     string,
     Record<string, { keys: Set<string>; files: Set<string> }>
   >;
@@ -806,7 +945,12 @@ async function printProjects(baseDir: string) {
     // @ts-expect-error
     for (const config of envConfig.paths) {
       const projectName = config.project ?? "default";
-      const currentProject = projects[projectName] ?? {};
+      const currentProject =
+        projects[projectName] ??
+        (Object.create(null) as Record<
+          string,
+          { keys: Set<string>; files: Set<string> }
+        >);
       const currentEnv = currentProject[envName] ?? {
         keys: new Set(),
         files: new Set(),
@@ -973,41 +1117,22 @@ function parseCliArgs(args: string[]): CliCommand {
  * @param cwd - Working directory where to create the env-examples folder
  * @throws Error if initialization fails or files already exist
  */
-async function runInit(cwd: string) {
+async function runInit(cwd: string, dryRun: boolean) {
   const examplesDir = path.join(cwd, "env-examples");
 
-  // Check if env-examples directory already exists
   try {
-    const stat = await Bun.file(examplesDir).stat();
-    if (stat.isDirectory()) {
-      // Check if any .env.ts files exist in the directory
-      const glob = new Glob("*.env.ts");
-      let hasExistingFiles = false;
-      for await (const _file of glob.scan(examplesDir)) {
-        hasExistingFiles = true;
-        break;
-      }
-
-      if (hasExistingFiles) {
-        console.error(
-          `❌ Cannot initialize: Found existing environment files in ${examplesDir}`,
-        );
-        console.error(`💡 Suggestions:`);
-        console.error(`  • Use --cwd to initialize in a different directory`);
-        console.error(
-          `  • Remove or rename the existing env-examples directory`,
-        );
-        console.error(`  • Use 'genenvs list' to see current configurations`);
-        process.exit(1);
-      }
+    const examplesStat = await lstat(examplesDir);
+    if (examplesStat.isSymbolicLink()) {
+      throw new Error(
+        `Cannot initialize: ${examplesDir} must not be a symbolic link`,
+      );
     }
-  } catch {
-    // Directory doesn't exist, which is what we want
+    if (!examplesStat.isDirectory()) {
+      throw new Error(`Cannot initialize: ${examplesDir} is not a directory`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-
-  // Create env-examples directory
-  await mkdir(examplesDir, { recursive: true });
-  console.log(`📁 Created directory: ${examplesDir}`);
 
   // Template files with comprehensive comments
   const baseEnvTemplate = `
@@ -1170,6 +1295,24 @@ Visit the [main README](https://git-lab.atouchofcode.com/pub/libs/js/tree/main/p
 
   for (const file of files) {
     const filePath = path.join(examplesDir, file.name);
+    try {
+      await lstat(filePath);
+      throw new Error(`Cannot initialize: ${filePath} already exists`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  if (dryRun) {
+    console.log(`Would create genenvs examples in: ${examplesDir}`);
+    return;
+  }
+
+  await mkdir(examplesDir, { recursive: true });
+  console.log(`📁 Created directory: ${examplesDir}`);
+
+  for (const file of files) {
+    const filePath = path.join(examplesDir, file.name);
     await Bun.write(filePath, file.content);
     console.log(`📄 Created: ${filePath}`);
   }
@@ -1268,7 +1411,7 @@ async function runCli() {
         printProjects(process.cwd());
         break;
       case "init":
-        await runInit(command.options.cwd);
+        await runInit(command.options.cwd, command.options.dryRun);
         break;
     }
   } catch (error) {

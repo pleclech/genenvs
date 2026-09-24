@@ -47,7 +47,7 @@ function valueToString(
         parentPath,
       );
     default:
-      return "null";
+      throw new Error(`Unsupported JS value: ${typeof value} is not supported`);
   }
 }
 

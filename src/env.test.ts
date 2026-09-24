@@ -483,4 +483,33 @@ describe("ENV Serialization", () => {
       expect(generated.includes("#")).toBe(!noComments);
     }
   });
+
+  test("rejects distinct paths that flatten to the same variable name", async () => {
+    const Schema = type({
+      nested: { a_b: "string" },
+      nested_a: { b: "string" },
+    });
+    const env = makeEnv(Schema, {
+      nested: { a_b: "first" },
+      nested_a: { b: "second" },
+    });
+    const target = join(tempDir, "collision.env");
+    const config = makeConfig(env, {
+      file: "collision.env",
+      dirs: ["."],
+      keys: [".nested.a_b", ".nested_a.b"],
+    });
+
+    await expect(
+      generateEnv(
+        false,
+        "collision",
+        config,
+        "",
+        join(tempDir, "collision.env.ts"),
+        tempDir,
+      ),
+    ).rejects.toThrow(/duplicate ENV key.*NESTED_A_B/i);
+    expect(await Bun.file(target).exists()).toBe(false);
+  });
 });
