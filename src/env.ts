@@ -65,11 +65,15 @@ function flattenObject(
   obj: Record<string, unknown>,
   parentKey = "",
   result: Record<string, unknown> = Object.create(null),
+  seen: Set<object> = new Set(),
 ): Record<string, unknown> {
   for (const [key, value] of Object.entries(obj)) {
     const newKey = parentKey ? `${parentKey}_${key}` : key;
 
     if (value && typeof value === "object" && !Array.isArray(value)) {
+      if (seen.has(value)) {
+        throw new Error(`circular reference in ENV value at <${newKey}>`);
+      }
       const entries = Object.entries(value);
       if (entries.length === 0) {
         if (Object.hasOwn(result, newKey)) {
@@ -77,7 +81,12 @@ function flattenObject(
         }
         result[newKey] = value;
       } else {
-        flattenObject(value as Record<string, unknown>, newKey, result);
+        seen.add(value);
+        try {
+          flattenObject(value as Record<string, unknown>, newKey, result, seen);
+        } finally {
+          seen.delete(value);
+        }
       }
     } else {
       if (Object.hasOwn(result, newKey)) {

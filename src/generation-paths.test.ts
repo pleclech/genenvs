@@ -398,7 +398,7 @@ describe("generation destination safety", () => {
   });
 
   test("stages every output before replacing existing files", async () => {
-    if (process.platform === "win32") return;
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
 
     const outputRoot = await mkdtemp(joinTmp("genenvs-write-failure-"));
     const firstTarget = path.join(outputRoot, "first.env");

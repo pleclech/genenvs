@@ -117,20 +117,32 @@ function collectRenderedEnvVariables(
   secretPaths: readonly { segments: readonly string[] }[],
   secrets: SecretRenderPolicy,
   variables: Map<string, RenderedEnvVariable>,
+  seen: Set<object> = new Set(),
 ): void {
   if (value && typeof value === "object" && !Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new Error(
+        `circular reference in ENV value at <${valuePath.join(".")}>`,
+      );
+    }
     const entries = Object.entries(value);
     if (entries.length > 0) {
-      for (const [key, childValue] of entries) {
-        collectRenderedEnvVariables(
-          childValue,
-          [...valuePath, key],
-          [...nameSegments, key],
-          prefix,
-          secretPaths,
-          secrets,
-          variables,
-        );
+      seen.add(value);
+      try {
+        for (const [key, childValue] of entries) {
+          collectRenderedEnvVariables(
+            childValue,
+            [...valuePath, key],
+            [...nameSegments, key],
+            prefix,
+            secretPaths,
+            secrets,
+            variables,
+            seen,
+          );
+        }
+      } finally {
+        seen.delete(value);
       }
       return;
     }
