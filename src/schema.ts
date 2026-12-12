@@ -54,25 +54,28 @@ function mergeObjects(
 ): Record<string, unknown> {
   if (seen.has(source)) return target;
   seen.add(source);
-
-  for (const [key, srcVal] of Object.entries(source)) {
-    if (UNSAFE_KEYS.has(key) || srcVal === undefined) continue;
-    if (Array.isArray(srcVal)) {
-      target[key] = cloneValue(srcVal);
-    } else if (isPlainObject(srcVal)) {
-      const existing = target[key];
-      if (isPlainObject(existing)) {
-        mergeObjects(existing, srcVal, seen);
+  try {
+    for (const [key, srcVal] of Object.entries(source)) {
+      if (UNSAFE_KEYS.has(key) || srcVal === undefined) continue;
+      if (Array.isArray(srcVal)) {
+        target[key] = cloneValue(srcVal);
+      } else if (isPlainObject(srcVal)) {
+        const existing = target[key];
+        if (isPlainObject(existing)) {
+          mergeObjects(existing, srcVal, seen);
+        } else {
+          target[key] = mergeObjects({}, srcVal, seen);
+        }
+      } else if (srcVal instanceof Date) {
+        target[key] = new Date(srcVal.getTime());
       } else {
-        target[key] = mergeObjects({}, srcVal, seen);
+        target[key] = srcVal;
       }
-    } else if (srcVal instanceof Date) {
-      target[key] = new Date(srcVal.getTime());
-    } else {
-      target[key] = srcVal;
     }
+    return target;
+  } finally {
+    seen.delete(source);
   }
-  return target;
 }
 
 /**
@@ -159,6 +162,7 @@ export function makeEnv<T extends Record<string, unknown>>(
       mergeObjects(tmp as Record<string, unknown>, b);
     }
   }
+  delete (tmp as Record<string, unknown>).$schema;
 
   const res = schema(tmp);
   if (res instanceof ArkErrors) {

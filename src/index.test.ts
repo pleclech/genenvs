@@ -106,6 +106,46 @@ describe("makeEnv", () => {
     expect(validBase.value).toBe("good");
     expect(invalidOverrides).toEqual(originalInvalidOverrides);
   });
+
+  test("merges shared non-cyclic object references across sibling keys", () => {
+    const Schema = type({
+      primary: { host: "string", port: "number" },
+      replica: { host: "string", port: "number" },
+    });
+    const shared = { host: "db.internal", port: 5432 };
+
+    const merged = makeEnv(
+      Schema,
+      {
+        primary: { host: "init-a", port: 1 },
+        replica: { host: "init-b", port: 2 },
+      },
+      { primary: shared, replica: shared },
+    );
+
+    expect(merged.primary).toEqual({ host: "db.internal", port: 5432 });
+    expect(merged.replica).toEqual({ host: "db.internal", port: 5432 });
+    expect(merged.primary).not.toBe(shared);
+    expect(merged.replica).not.toBe(shared);
+  });
+
+  test("strips $schema from rest overrides when merging makeEnv outputs", () => {
+    const StrictSchema = type({
+      "+": "reject",
+      host: "string",
+      port: "number",
+    });
+    const base = makeEnv(StrictSchema, { host: "base.internal", port: 5432 });
+    const override = makeEnv(StrictSchema, {
+      host: "override.internal",
+      port: 5433,
+    });
+
+    const merged = makeEnv(StrictSchema, base, override);
+
+    expect(merged.host).toBe("override.internal");
+    expect(merged.port).toBe(5433);
+  });
 });
 
 describe("makeConfig", () => {
