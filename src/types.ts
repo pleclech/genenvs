@@ -4,6 +4,7 @@ declare module "arktype" {
   interface ArkEnv {
     meta(): {
       secret?: boolean;
+      sourceEnv?: string;
     };
   }
 }
@@ -76,7 +77,9 @@ export type Field = {
 };
 
 export type SchemaNode = {
-  meta?: string | { description?: string; secret?: boolean };
+  meta?:
+    | string
+    | { description?: string; secret?: boolean; sourceEnv?: string };
   optional?: Field[];
   required?: Field[];
   [key: string]: unknown;
@@ -123,6 +126,7 @@ export type RenderedEnvVariable = Readonly<{
   name: string;
   value: string;
   secret: boolean;
+  sourceEnv?: string;
 }>;
 
 /** Controls how fields marked as secrets may appear in rendered output. */

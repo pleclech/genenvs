@@ -973,4 +973,190 @@ export { config };
     expect(result.stdout).not.toContain("top-secret-list-value");
     expect(result.stderr).not.toContain("top-secret-list-value");
   });
+
+  test("kubernetes --only configmap works with unset secretEnv and without --allow-plaintext-secrets", async () => {
+    const projectDir = await mkdtemp(
+      path.join(tmpdir(), "genenvs-k8s-configmap-"),
+    );
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    const envKey = "GENENVS_TEST_K8S_UNSET_SECRET";
+    await writeFile(
+      path.join(projectDir, "prod.env.ts"),
+      `
+import { makeConfig, makeEnv, secretEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({
+  publicValue: "string",
+  token: secretEnv(${JSON.stringify(envKey)}),
+});
+export const config = makeConfig(
+  makeEnv(Schema, { publicValue: "visible" }),
+  { project: "api", file: "config.env", dirs: ["api"], prefix: "APP", keys: [".publicValue", ".token"] },
+);
+`,
+    );
+
+    const result = await runCli(
+      [
+        "kubernetes",
+        "prod",
+        "--cwd",
+        projectDir,
+        "--project",
+        "api",
+        "--only",
+        "configmap",
+        "--namespace",
+        "prod-apps",
+      ],
+      PACKAGE_DIR,
+      { [envKey]: undefined },
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain('kind: "ConfigMap"');
+    expect(result.stdout).toContain('name: "genenvs-api-prod"');
+    expect(result.stdout).toContain('namespace: "prod-apps"');
+    expect(result.stdout).toContain('APP_PUBLICVALUE: "visible"');
+    expect(result.stdout).not.toContain('kind: "Secret"');
+    expect(result.stdout).not.toContain("APP_TOKEN");
+    expect(result.stdout).not.toContain("[REDACTED]");
+  });
+
+  test("kubernetes --only secret and validation flags behave cleanly", async () => {
+    const projectDir = await createDeliveryProject();
+
+    const blocked = await runCli([
+      "kubernetes",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+      "--only",
+      "secret",
+    ]);
+    expect(blocked.exitCode).not.toBe(0);
+    expect(blocked.stderr).toContain("secret field <token>");
+    expect(blocked.stdout).not.toContain("private-value");
+
+    const secretOnly = await runCli([
+      "kubernetes",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+      "--only",
+      "secret",
+      "--namespace",
+      "prod",
+      "--allow-plaintext-secrets",
+    ]);
+    expect(secretOnly.exitCode).toBe(0);
+    expect(secretOnly.stdout).toContain('kind: "Secret"');
+    expect(secretOnly.stdout).toContain('name: "genenvs-api-prod-secrets"');
+    expect(secretOnly.stdout).toContain('namespace: "prod"');
+    expect(secretOnly.stdout).toContain('APP_TOKEN: "private-value"');
+    expect(secretOnly.stdout).not.toContain('kind: "ConfigMap"');
+    expect(secretOnly.stdout).not.toContain("APP_PUBLICVALUE");
+
+    const emptySecret = await runCli([
+      "kubernetes",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--project",
+      "web",
+      "--only",
+      "secret",
+      "--allow-plaintext-secrets",
+    ]);
+    expect(emptySecret.exitCode).not.toBe(0);
+    expect(emptySecret.stderr).toContain(
+      "do not define any Kubernetes Secret resources",
+    );
+
+    const invalidOnly = await runCli([
+      "kubernetes",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--only",
+      "bogus",
+    ]);
+    expect(invalidOnly.exitCode).not.toBe(0);
+    expect(invalidOnly.stderr).toContain("--only must be one of");
+
+    const invalidNamespace = await runCli([
+      "kubernetes",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--namespace",
+      "Invalid_Namespace",
+    ]);
+    expect(invalidNamespace.exitCode).not.toBe(0);
+    expect(invalidNamespace.stderr).toContain("invalid Kubernetes namespace");
+
+    const wrongCommand = await runCli([
+      "generate",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--only",
+      "configmap",
+    ]);
+    expect(wrongCommand.exitCode).not.toBe(0);
+    expect(wrongCommand.stderr).toContain(
+      "--only and --namespace can only be used with kubernetes",
+    );
+  });
+
+  test("supports --help, inline --flag=value options, repeatable --project, and rejects unknown flags", async () => {
+    const projectDir = await createDeliveryProject();
+
+    for (const helpFlag of ["--help", "-h"]) {
+      const help = await runCli([helpFlag]);
+      expect(help.exitCode).toBe(0);
+      expect(help.stdout).toContain("genenvs [command] [options] [arguments]");
+    }
+
+    const inlineK8s = await runCli([
+      "kubernetes",
+      "prod",
+      `--cwd=${projectDir}`,
+      "--project=api",
+      "--only=configmap",
+      "--namespace=prod-apps",
+    ]);
+    expect(inlineK8s.exitCode).toBe(0);
+    expect(inlineK8s.stdout).toContain('kind: "ConfigMap"');
+    expect(inlineK8s.stdout).toContain('name: "genenvs-api-prod"');
+    expect(inlineK8s.stdout).toContain('namespace: "prod-apps"');
+    expect(inlineK8s.stdout).not.toContain('kind: "Secret"');
+
+    const repeatedProjects = await runCli([
+      "kubernetes",
+      "prod",
+      `--cwd=${projectDir}`,
+      "--project",
+      "api",
+      "--project",
+      "web",
+      "--only=configmap",
+    ]);
+    expect(repeatedProjects.exitCode).toBe(0);
+    expect(repeatedProjects.stdout).toContain('name: "genenvs-api-prod"');
+    expect(repeatedProjects.stdout).toContain('name: "genenvs-web-prod"');
+
+    const unknownFlag = await runCli([
+      "kubernetes",
+      "prod",
+      `--cwd=${projectDir}`,
+      "--namesapce=prod",
+    ]);
+    expect(unknownFlag.exitCode).not.toBe(0);
+    expect(unknownFlag.stderr).toContain("Unknown option: --namesapce=prod");
+  });
 });

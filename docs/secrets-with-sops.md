@@ -58,7 +58,7 @@ API_KEY: another-secret-api-key
 
 ```ts
 // envs/prod.env.ts
-import { makeConfig, makeEnv, secretEnv, secretEnvVar, type } from "@atoc/genenvs";
+import { makeConfig, makeEnv, secretEnv, type } from "@atoc/genenvs";
 
 const Schema = type({
   env: "string",
@@ -67,9 +67,7 @@ const Schema = type({
     pass: secretEnv("DB_PASS"),
   },
   api: {
-    key: type("string")
-      .configure({ secret: true, description: "Upstream API key" })
-      .default(secretEnvVar("API_KEY")),
+    key: secretEnv("API_KEY", "Upstream API key"),
   },
 });
 
@@ -109,8 +107,9 @@ cd envs
 # Recommended: run process with secrets in RAM only (no .env file on disk)
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs exec prod --project api --allow-plaintext-secrets -- bun run start'
 
-# Emit ConfigMap + Secret YAML (seal/encrypt for GitOps, or apply in CI; see delivery-adapters.md)
-sops exec-env secrets.prod.enc.yaml 'bunx genenvs kubernetes prod --project api --allow-plaintext-secrets | kubectl apply -f -'
+# Kubernetes GitOps ConfigMap (no decryption needed) + sealed Secret via kubeseal (see delivery-adapters.md)
+bunx genenvs kubernetes prod --project api --only configmap --namespace prod > configmap.yaml
+sops exec-env secrets.prod.enc.yaml 'bunx genenvs kubernetes prod --project api --only secret --namespace prod --allow-plaintext-secrets | kubeseal --format yaml > sealed-secret.yaml'
 
 # Write generated files locally when required (keep output paths in .gitignore!)
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs generate prod --allow-plaintext-secrets'

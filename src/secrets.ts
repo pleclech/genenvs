@@ -125,6 +125,9 @@ export function assertNoMissingSecrets(
  * plaintext secret rendering is requested.
  */
 export function secretEnvVar(name: string): () => string {
+  if (name.trim().length === 0) {
+    throw new Error("secret environment variable name must be non-empty");
+  }
   return () => {
     const val = process.env[name];
     return val !== undefined && val !== ""
@@ -136,8 +139,14 @@ export function secretEnvVar(name: string): () => string {
 /**
  * Defines a required secret string schema field backed by process.env[name].
  */
-export function secretEnv(name: string) {
-  return type("string").configure({ secret: true }).default(secretEnvVar(name));
+export function secretEnv(name: string, description?: string) {
+  return type("string")
+    .configure({
+      secret: true,
+      sourceEnv: name,
+      ...(description ? { description } : {}),
+    })
+    .default(secretEnvVar(name));
 }
 
 export function pathStartsWith(

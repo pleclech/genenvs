@@ -4,7 +4,12 @@ import { Glob } from "bun";
 import { printDiffContent, printUnifiedHunkDiff } from "./diff";
 import { runInit } from "./init";
 import { generateEnv, renderEnv, validateDestinationPath } from "./render";
-import type { ExportEnv, ExportEnvSchema, RenderedEnvVariable } from "./types";
+import type {
+  ExportEnv,
+  ExportEnvSchema,
+  RenderedEnvVariable,
+  SecretRenderPolicy,
+} from "./types";
 import { serializeYamlObject } from "./yaml";
 
 const loadedEnvironmentConfigs = new Map<string, ExportEnv<ExportEnvSchema>>();
@@ -85,6 +90,17 @@ export async function generateEnvByName(
   );
 }
 
+type KubernetesResourceFilter = "all" | "configmap" | "secret";
+
+const KUBERNETES_NAMESPACE_PATTERN = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
+const VALUE_OPTIONS = new Set([
+  "--cwd",
+  "--project",
+  "--rebase",
+  "--only",
+  "--namespace",
+]);
+
 type CliOptions = {
   allowPlaintextSecrets: boolean;
   dryRun: boolean;
@@ -93,6 +109,8 @@ type CliOptions = {
   projects?: string[];
   rebase?: string;
   flat: boolean;
+  only?: KubernetesResourceFilter;
+  namespace?: string;
 };
 
 type CliCommand =
@@ -210,7 +228,7 @@ async function renderEnvironmentVariables(
   envName: string,
   baseDir: string,
   projects: readonly string[] | undefined,
-  allowPlaintextSecrets: boolean,
+  secretsPolicy: SecretRenderPolicy,
 ): Promise<Map<string, Map<string, RenderedEnvVariable>>> {
   const loaded = await loadEnvironmentForCli(envName, baseDir);
 
@@ -220,7 +238,7 @@ async function renderEnvironmentVariables(
       noEnvComments: true,
       outputRoot: baseDir,
       projects,
-      secrets: allowPlaintextSecrets ? "include" : "error",
+      secrets: secretsPolicy,
       sourceModulePath: loaded.modulePath,
     });
     const envFiles = renderedFiles.filter(
@@ -277,12 +295,20 @@ async function printKubernetesResources(
   baseDir: string,
   projects: readonly string[] | undefined,
   allowPlaintextSecrets: boolean,
+  only: KubernetesResourceFilter = "all",
+  namespace?: string,
 ): Promise<void> {
+  const secretsPolicy: SecretRenderPolicy =
+    only === "configmap"
+      ? "redact"
+      : allowPlaintextSecrets
+        ? "include"
+        : "error";
   const variablesByProject = await renderEnvironmentVariables(
     envName,
     baseDir,
     projects,
-    allowPlaintextSecrets,
+    secretsPolicy,
   );
   const resources: unknown[] = [];
   const resourceNames = new Set<string>();
@@ -305,7 +331,7 @@ async function printKubernetesResources(
     }
 
     const name = kubernetesResourceName(project, envName);
-    if (Object.keys(publicData).length > 0) {
+    if (only !== "secret" && Object.keys(publicData).length > 0) {
       if (resourceNames.has(name)) {
         throw new Error(
           `${envName}: multiple resources resolve to Kubernetes name <${name}>`,
@@ -315,11 +341,11 @@ async function printKubernetesResources(
       resources.push({
         apiVersion: "v1",
         kind: "ConfigMap",
-        metadata: { name },
+        metadata: namespace ? { name, namespace } : { name },
         data: publicData,
       });
     }
-    if (Object.keys(secretData).length > 0) {
+    if (only !== "configmap" && Object.keys(secretData).length > 0) {
       const secretName = `${name.slice(0, 55).replace(/-+$/g, "")}-secrets`;
       if (resourceNames.has(secretName)) {
         throw new Error(
@@ -330,11 +356,19 @@ async function printKubernetesResources(
       resources.push({
         apiVersion: "v1",
         kind: "Secret",
-        metadata: { name: secretName },
+        metadata: namespace
+          ? { name: secretName, namespace }
+          : { name: secretName },
         type: "Opaque",
         stringData: secretData,
       });
     }
+  }
+
+  if (resources.length === 0) {
+    throw new Error(
+      `${envName}: selected projects do not define any Kubernetes ${only === "configmap" ? "ConfigMap " : only === "secret" ? "Secret " : ""}resources`,
+    );
   }
 
   console.log(
@@ -353,7 +387,7 @@ async function executeWithEnvironment(
     envName,
     baseDir,
     projects,
-    allowPlaintextSecrets,
+    allowPlaintextSecrets ? "include" : "error",
   );
   const childEnv = { ...process.env };
   const injected = new Map<string, string>();
@@ -546,10 +580,12 @@ Options:
   --allow-plaintext-secrets
                         Permit secret fields in generated or delivered output
   --cwd <path>          Change the working directory (default: current directory)
-  --no-env-comments     Generate .env files without comments or headers
-  --project <name>      Project name to filter environment files
+  --no-env-comments     Omit generated headers across all formats and comments in .env files
+  --project <name>      Project name to filter (comma-separated or repeatable)
   --rebase <path>       Output directory for generated files (default: same as input)
   --flat                Generate all files in the root of the output directory (requires --rebase)
+  --only <type>         Filter Kubernetes resources: all, configmap, or secret
+  --namespace <name>    Set metadata.namespace on generated Kubernetes resources
 
 Examples:
   genenvs init                          Initialize example environment files
@@ -559,8 +595,10 @@ Examples:
   genenvs manifest prod                 Print redacted artifacts as JSON
   genenvs manifest prod --allow-plaintext-secrets
                                          Print artifacts with plaintext secrets as JSON
+  genenvs kubernetes prod --project api --only configmap --namespace prod
+                                         Print ConfigMap YAML without plaintext secrets
   genenvs kubernetes prod --project api --allow-plaintext-secrets
-                                         Print Kubernetes resources as YAML
+                                         Print ConfigMap and Secret YAML
   genenvs exec local --project api --allow-plaintext-secrets -- bun run start
                                          Run a command without writing env files
   genenvs generate prod --dry-run       Preview prod environment config
@@ -572,15 +610,19 @@ Examples:
 }
 
 function parseCliArgs(args: string[]): CliCommand {
+  const projects: string[] = [];
   const options: CliOptions = {
     allowPlaintextSecrets: false,
     dryRun: false,
     cwd: process.cwd(),
     noEnvComments: false,
-    projects: [],
+    projects,
     flat: false,
   };
   const command = args[0];
+  if (command === "--help" || command === "-h") {
+    return { name: "help", description: "Show help", options, args: [] };
+  }
   const parsedArgs: string[] = [];
 
   for (let i = 1; i < args.length; i++) {
@@ -589,7 +631,31 @@ function parseCliArgs(args: string[]): CliCommand {
       parsedArgs.push(...args.slice(i));
       break;
     }
-    switch (arg) {
+
+    const eqIndex = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const candidateFlag = eqIndex > 2 ? arg.slice(0, eqIndex) : "";
+    const hasInlineValue = eqIndex > 2 && VALUE_OPTIONS.has(candidateFlag);
+    const flag = hasInlineValue ? candidateFlag : arg;
+    const inlineValue = hasInlineValue ? arg.slice(eqIndex + 1) : undefined;
+
+    const readOptionValue = (
+      missingMessage: string,
+      allowEmptyInline = false,
+    ): string => {
+      if (inlineValue !== undefined) {
+        if (!allowEmptyInline && inlineValue.length === 0) {
+          throw new Error(missingMessage);
+        }
+        return inlineValue;
+      }
+      i++;
+      if (i >= args.length) {
+        throw new Error(missingMessage);
+      }
+      return args[i];
+    };
+
+    switch (flag) {
       case "--dry-run":
         options.dryRun = true;
         break;
@@ -597,37 +663,62 @@ function parseCliArgs(args: string[]): CliCommand {
         options.allowPlaintextSecrets = true;
         break;
       case "--cwd":
-        i++;
-        if (i >= args.length) {
-          throw new Error("--cwd requires a directory path");
-        }
-        options.cwd = args[i];
+        options.cwd = readOptionValue("--cwd requires a directory path");
         break;
       case "--no-env-comments":
         options.noEnvComments = true;
         break;
-      case "--project":
-        i++;
-        if (i >= args.length) {
+      case "--project": {
+        const rawProjects = readOptionValue("--project requires project names");
+        const items = rawProjects.split(",").filter((item) => item.length > 0);
+        if (items.length === 0) {
           throw new Error("--project requires project names");
         }
-        // Support comma-separated values
-        options.projects = args[i].split(",");
+        // Support comma-separated and repeatable --project flags
+        projects.push(...items);
         break;
+      }
       case "--rebase":
-        i++;
-        if (i >= args.length) {
-          throw new Error("--rebase requires a directory path");
-        }
-        options.rebase = args[i];
+        options.rebase = readOptionValue("--rebase requires a directory path");
         break;
       case "--flat":
         options.flat = true;
         break;
+      case "--only": {
+        const value = readOptionValue(
+          "--only requires a resource type: all, configmap, or secret",
+          true,
+        );
+        if (value !== "all" && value !== "configmap" && value !== "secret") {
+          throw new Error(
+            `--only must be one of: all, configmap, secret (received <${value}>)`,
+          );
+        }
+        options.only = value;
+        break;
+      }
+      case "--namespace": {
+        const value = readOptionValue(
+          "--namespace requires a Kubernetes namespace name",
+          true,
+        );
+        if (!KUBERNETES_NAMESPACE_PATTERN.test(value)) {
+          throw new Error(
+            `invalid Kubernetes namespace <${value}>: expected lowercase DNS label`,
+          );
+        }
+        options.namespace = value;
+        break;
+      }
       case "--help":
       case "-h":
         return { name: "help", description: "Show help", options, args: [] };
       default:
+        if (arg.startsWith("-")) {
+          throw new Error(
+            `Unknown option: ${arg}\nUse 'genenvs help' to see available options`,
+          );
+        }
         parsedArgs.push(arg);
     }
   }
@@ -635,6 +726,13 @@ function parseCliArgs(args: string[]): CliCommand {
   // Validate that --flat is only used with --rebase
   if (options.flat && !options.rebase) {
     throw new Error("--flat can only be used with --rebase");
+  }
+
+  if (
+    command !== "kubernetes" &&
+    (options.only !== undefined || options.namespace !== undefined)
+  ) {
+    throw new Error("--only and --namespace can only be used with kubernetes");
   }
 
   switch (command) {
@@ -860,6 +958,8 @@ export async function runCli() {
           process.cwd(),
           command.options.projects,
           command.options.allowPlaintextSecrets,
+          command.options.only,
+          command.options.namespace,
         );
         break;
       case "exec":

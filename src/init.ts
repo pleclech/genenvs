@@ -150,7 +150,7 @@ For comprehensive documentation including:
 - CLI options and workflows
 - Best practices and troubleshooting
 
-Visit the [main README](https://git-lab.atouchofcode.com/pub/libs/js/tree/main/packages/genenvs/README.md) or run \`genenvs help\`.
+Visit the [main README](https://github.com/pleclech/genenvs#readme) or run \`genenvs help\`.
 
 ## 🚀 Quick Start
 
@@ -208,6 +208,6 @@ Visit the [main README](https://git-lab.atouchofcode.com/pub/libs/js/tree/main/p
   console.log(`   genenvs generate local    # Test local configuration`);
   console.log(`   genenvs generate prod     # Test production configuration`);
   console.log(
-    `\n💡 Customize the *.env.ts files, rename the ${examplesDir}  to match your application needs.`,
+    `\n💡 Customize the *.env.ts files, rename ${examplesDir} to match your application needs.`,
   );
 }

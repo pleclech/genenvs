@@ -121,11 +121,11 @@ database:
 
 > **Important:** `genenvs` does **not** encrypt or store secrets. Marking a field as secret only tells `genenvs` to hide it as `[REDACTED]` in `--dry-run`, `check`, `diff`, and `manifest`, and to refuse plaintext output unless you pass `--allow-plaintext-secrets`. Keep real secrets encrypted in an external tool like `sops` + `age` or your CI secret store.
 
-Use `secretEnv("VAR_NAME")` for a required secret string backed by `process.env[name]`, or `secretEnvVar("VAR_NAME")` inside `.default(...)` when you also want custom `.configure({ secret: true, description: "..." })` metadata:
+Use `secretEnv("VAR_NAME", "Optional description")` for a required secret string backed by `process.env[name]`, or `secretEnvVar("VAR_NAME")` inside `.default(...)` when composing custom schemas:
 
 ```ts
 // prod.env.ts
-import { makeConfig, makeEnv, secretEnv, secretEnvVar, type } from "@atoc/genenvs";
+import { makeConfig, makeEnv, secretEnv, type } from "@atoc/genenvs";
 
 const Schema = type({
   env: "string",
@@ -134,15 +134,13 @@ const Schema = type({
     pass: secretEnv("DB_PASS"),
   },
   api: {
-    key: type("string")
-      .configure({ secret: true, description: "Upstream API key" })
-      .default(secretEnvVar("API_KEY")),
+    key: secretEnv("API_KEY", "Upstream API key"),
   },
 });
 
 export const config = makeConfig(
   makeEnv(Schema, { env: "prod", db: { host: "10.0.1.10" }, api: {} }),
-  { file: ".env", dirs: ["./api"], keys: [".env", ".db", ".api"] },
+  { project: "api", file: ".env", dirs: ["./api"], keys: [".env", ".db", ".api"] },
 );
 ```
 
@@ -174,8 +172,9 @@ At deploy time, inject decrypted secrets in memory — prefer **diskless** proce
 # Zero-disk-write: inject into a child process in memory
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs exec prod --project api --allow-plaintext-secrets -- bun run start'
 
-# Emit ConfigMap + Secret YAML (seal/encrypt for GitOps, or apply in CI)
-sops exec-env secrets.prod.enc.yaml 'bunx genenvs kubernetes prod --project api --allow-plaintext-secrets | kubectl apply -f -'
+# GitOps ConfigMap (no decryption keys needed) vs. imperative CI apply
+bunx genenvs kubernetes prod --project api --only configmap --namespace prod
+sops exec-env secrets.prod.enc.yaml 'bunx genenvs kubernetes prod --project api --namespace prod --allow-plaintext-secrets | kubectl apply -f -'
 
 # Or emit a JSON manifest / write files (add generated secret files to .gitignore!)
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs manifest prod --allow-plaintext-secrets'
@@ -259,21 +258,23 @@ Schema `.describe(...)` annotations are emitted as comments across all file form
 | --- | --- | --- |
 | `genenvs generate <env>` | Write configured files (`--dry-run` previews without writing) | Rejects marked secrets unless `--allow-plaintext-secrets` (`--dry-run` redacts) |
 | `genenvs manifest <env>` | Print deterministic JSON (`schemaVersion: 1`) on stdout | Redacts by default; requires `--allow-plaintext-secrets` for plaintext |
-| `genenvs kubernetes <env>` | Stream deterministic K8s `ConfigMap` + `Secret` YAML on stdout | Requires `--allow-plaintext-secrets` when secret fields are selected |
+| `genenvs kubernetes <env>` | Stream deterministic K8s `ConfigMap` / `Secret` YAML on stdout (`--only`, `--namespace`) | `--only configmap` needs no secret decryption; `Secret` emission requires `--allow-plaintext-secrets` |
 | `genenvs exec <env> -- <cmd...>` | Spawn `<command...>` with `.env` vars injected directly (no shell/files) | Requires `--allow-plaintext-secrets` when secret fields are selected; returns child exit code |
 
-Run `genenvs help` for inline usage. All other commands exit `0` on success and `1` on validation, secret-policy, path, or runtime error (`diff` also exits `1` when outputs differ).
+Run `genenvs help` (or `genenvs --help`) for inline usage. Options with values also accept `--option=value` syntax. All other commands exit `0` on success and `1` on validation, secret-policy, path, or runtime error (`diff` also exits `1` when outputs differ).
 
 ### Options
 
 | Option | Commands | Description |
 | --- | --- | --- |
 | `--cwd <path>` | All | Working directory containing `*.env.ts` modules (default: `.`) |
-| `--project <names>` | `generate`, `check`, `diff`, `manifest`, `kubernetes`, `exec` | Comma-separated project filter matching `config.project` (`"default"` if omitted) |
+| `--project <names>` | `generate`, `check`, `diff`, `manifest`, `kubernetes`, `exec` | Comma-separated or repeatable project filter matching `config.project` (`"default"` if omitted) |
 | `--allow-plaintext-secrets` | `generate`, `manifest`, `kubernetes`, `exec` | Permit `secret: true` fields in generated or delivered output |
 | `--dry-run` | `generate`, `init` | Preview outputs without writing files |
 | `--rebase <path>` | `generate` | Write outputs under `<path>/.envs` instead of `--cwd` |
 | `--flat` | `generate` | Write all files directly under `<path>` with no subdirectories (requires `--rebase`) |
+| `--only <type>` | `kubernetes` | Filter generated K8s resources: `all` (default), `configmap`, or `secret` |
+| `--namespace <name>` | `kubernetes` | Set `metadata.namespace` on generated Kubernetes resources |
 | `--no-env-comments` | `generate` | Omit generated file headers across all formats (and field comments in `.env` outputs) |
 
 ## Programmatic API
@@ -283,14 +284,14 @@ Run `genenvs help` for inline usage. All other commands exit `0` on success and 
 - `type`, `ArkErrors` — Re-exported from `arktype`.
 - `envVar(name, defaultValue)` — Returns a lazy getter reading `process.env[name]` coerced to `typeof defaultValue` (`string | number | boolean`).
 - `getEnvVar(name, defaultValue)` — Reads and coerces `process.env[name]` immediately.
-- `secretEnv(name)` — Shorthand for `type("string").configure({ secret: true }).default(secretEnvVar(name))`.
+- `secretEnv(name, description?)` — Shorthand for `type("string").configure({ secret: true, sourceEnv: name, description }).default(secretEnvVar(name))`.
 - `secretEnvVar(name)` — Returns a lazy getter for a required secret env var (redacted when unset; throws on `secrets: "include"` if missing or empty).
 
 ### Build, Render & Write
 
 - `makeEnv(schema, base, ...overrides)` — Deep-merges partial overrides and validates the result against an ArkType schema (`$schema` attached).
 - `makeConfig(env, ...exports)` — Binds export targets (deduplicating `file` + `files`) and returns `{ env, paths, setEnv }`.
-- `renderEnv(config, options)` — Renders all configured files in memory without touching disk and returns `readonly RenderedEnvFile[]` (`{ path, content, project, format, variables? }`). `secrets` defaults to `"error"` (pass `"redact"` or `"include"`).
+- `renderEnv(config, options)` — Renders all configured files in memory without touching disk and returns `readonly RenderedEnvFile[]` (`{ path, content, project, format, variables? }`, where each variable has `{ name, value, secret, sourceEnv? }`). `secrets` defaults to `"error"` (pass `"redact"` or `"include"`).
 - `generateEnv(dryRun, envName, config, fileIndent, modulePath, outputRoot, writer?, noEnvComments?, projects?, flat?, allowPlaintextSecrets?): Promise<void>` — Writes generated files for a `config` object with path validation, temp-file staging, and rollback on failure.
 - `generateEnvByName(dryRun, envName, outputRoot, noEnvComments, projects?, flat?, allowPlaintextSecrets?): Promise<void>` — Loads `./<envName>.env.ts` from `process.cwd()` and calls `generateEnv(...)`.
 
@@ -316,12 +317,12 @@ for (const artifact of artifacts) {
 Output:
 
 ```text
-default env /virtual/output/api/.env
+api env /virtual/output/api/.env
 [
   { name: "ENV", value: "prod", secret: false },
   { name: "DB_HOST", value: "10.0.1.10", secret: false },
-  { name: "DB_PASS", value: "[REDACTED]", secret: true },
-  { name: "API_KEY", value: "[REDACTED]", secret: true }
+  { name: "DB_PASS", value: "[REDACTED]", secret: true, sourceEnv: "DB_PASS" },
+  { name: "API_KEY", value: "[REDACTED]", secret: true, sourceEnv: "API_KEY" }
 ]
 ```
 

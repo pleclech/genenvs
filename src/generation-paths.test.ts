@@ -782,6 +782,125 @@ describe("generation destination safety", () => {
     });
     expect(redacted.content).not.toContain("top-secret-password");
   });
+
+  test("renderEnv populates sourceEnv metadata from secretEnv when unset or set", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-source-env-"));
+    const envKey = "GENENVS_TEST_SOURCE_ENV";
+    const original = process.env[envKey];
+    delete process.env[envKey];
+
+    try {
+      const SourceEnvSchema = type({
+        db: {
+          host: "string",
+          password: secretEnv(envKey),
+        },
+      });
+      const unsetConfig = makeConfig(
+        makeEnv(SourceEnvSchema, { db: { host: "10.0.1.10" } }),
+        {
+          file: "config.env",
+          dirs: ["."],
+          keys: [".db.host", ".db.password"],
+        },
+      );
+
+      const [redacted] = renderEnv(unsetConfig, {
+        generatedAt: new Date(0),
+        noEnvComments: true,
+        outputRoot,
+        secrets: "redact",
+      });
+      expect(redacted.variables).toEqual([
+        { name: "DB_HOST", value: "10.0.1.10", secret: false },
+        {
+          name: "DB_PASSWORD",
+          value: "[REDACTED]",
+          secret: true,
+          sourceEnv: envKey,
+        },
+      ]);
+
+      process.env[envKey] = "real-db-password";
+      const setConfig = makeConfig(
+        makeEnv(SourceEnvSchema, { db: { host: "10.0.1.10" } }),
+        {
+          file: "config.env",
+          dirs: ["."],
+          keys: [".db.host", ".db.password"],
+        },
+      );
+      const [included] = renderEnv(setConfig, {
+        generatedAt: new Date(0),
+        noEnvComments: true,
+        outputRoot,
+        secrets: "include",
+      });
+      expect(included.variables).toEqual([
+        { name: "DB_HOST", value: "10.0.1.10", secret: false },
+        {
+          name: "DB_PASSWORD",
+          value: "real-db-password",
+          secret: true,
+          sourceEnv: envKey,
+        },
+      ]);
+    } finally {
+      if (original === undefined) {
+        delete process.env[envKey];
+      } else {
+        process.env[envKey] = original;
+      }
+    }
+  });
+
+  test("secretEnv accepts an optional description and rejects blank env var names", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-secret-desc-"));
+    const envKey = "GENENVS_TEST_SECRET_DESC";
+    const original = process.env[envKey];
+    delete process.env[envKey];
+
+    try {
+      expect(() => secretEnvVar("")).toThrow(
+        "secret environment variable name must be non-empty",
+      );
+      expect(() => secretEnv("   ")).toThrow(
+        "secret environment variable name must be non-empty",
+      );
+
+      const Schema = type({
+        db: {
+          password: secretEnv(envKey, "Primary database password"),
+        },
+      });
+      const config = makeConfig(makeEnv(Schema, { db: {} }), {
+        file: "config.env",
+        dirs: ["."],
+        keys: [".db.password"],
+      });
+
+      const [redacted] = renderEnv(config, {
+        generatedAt: new Date(0),
+        outputRoot,
+        secrets: "redact",
+      });
+      expect(redacted.content).toContain("# Primary database password\n");
+      expect(redacted.variables).toEqual([
+        {
+          name: "DB_PASSWORD",
+          value: "[REDACTED]",
+          secret: true,
+          sourceEnv: envKey,
+        },
+      ]);
+    } finally {
+      if (original === undefined) {
+        delete process.env[envKey];
+      } else {
+        process.env[envKey] = original;
+      }
+    }
+  });
 });
 
 function joinTmp(prefix: string): string {

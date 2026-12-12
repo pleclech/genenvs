@@ -115,6 +115,9 @@ function collectRenderedEnvVariables(
   nameSegments: readonly string[],
   prefix: string | undefined,
   secretPaths: readonly { segments: readonly string[] }[],
+  descriptions: Readonly<
+    Record<string, { description: string; secret: boolean; sourceEnv?: string }>
+  >,
   secrets: SecretRenderPolicy,
   variables: Map<string, RenderedEnvVariable>,
   seen: Set<object> = new Set(),
@@ -136,6 +139,7 @@ function collectRenderedEnvVariables(
             [...nameSegments, key],
             prefix,
             secretPaths,
+            descriptions,
             secrets,
             variables,
             seen,
@@ -160,11 +164,16 @@ function collectRenderedEnvVariables(
         pathStartsWith(valuePath, segments) ||
         pathStartsWith(segments, valuePath),
     );
+  const pathKey = valuePath.join(".");
+  const sourceEnv = Object.hasOwn(descriptions, pathKey)
+    ? descriptions[pathKey]?.sourceEnv
+    : undefined;
   variables.set(name, {
     name,
     value:
       secret && secrets === "redact" ? "[REDACTED]" : envValueToString(value),
     secret,
+    ...(sourceEnv ? { sourceEnv } : {}),
   });
 }
 
@@ -504,6 +513,7 @@ export function renderEnv<T extends ExportEnvSchema>(
                 outPaths,
                 config.prefix,
                 secretPaths,
+                descriptions,
                 secrets,
                 variables as Map<string, RenderedEnvVariable>,
               );

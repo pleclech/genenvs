@@ -275,8 +275,10 @@ export function getSchemaDescriptions(schema: {
   json?: SchemaNode;
   configure?: () => { json: SchemaNode };
 }) {
-  const descriptions: Record<string, { description: string; secret: boolean }> =
-    {};
+  const descriptions: Record<
+    string,
+    { description: string; secret: boolean; sourceEnv?: string }
+  > = {};
   const rootJson = schema.json ?? schema.configure?.().json;
   if (!rootJson) return descriptions;
   const seen = new WeakSet<object>();
@@ -310,7 +312,17 @@ export function getSchemaDescriptions(schema: {
         const secret =
           previous?.secret === true ||
           (typeof meta === "object" && meta.secret === true);
-        descriptions[currentPath] = { description, secret };
+        const sourceEnv =
+          (typeof meta === "object" &&
+          typeof meta.sourceEnv === "string" &&
+          meta.sourceEnv.length > 0
+            ? meta.sourceEnv
+            : undefined) ?? previous?.sourceEnv;
+        descriptions[currentPath] = {
+          description,
+          secret,
+          ...(sourceEnv ? { sourceEnv } : {}),
+        };
       }
 
       processFields(schemaNode.required ?? [], currentPath);

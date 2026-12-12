@@ -16,24 +16,128 @@ sops exec-env secrets.prod.enc.yaml \
 
 ## 2. Kubernetes (`genenvs kubernetes`)
 
-`genenvs kubernetes` compiles and validates your typed schema into a deterministic multi-document YAML stream with one `ConfigMap` (`genenvs-<project>-<env>`) for public variables and one `Secret` (`genenvs-<project>-<env>-secrets`) for marked secret variables — complementing cluster secret tools rather than replacing them:
+`genenvs kubernetes` compiles and validates your typed schema into deterministic Kubernetes `ConfigMap` (`genenvs-<project>-<env>`) and `Secret` (`genenvs-<project>-<env>-secrets`) YAML manifests on stdout. Use `--only` and `--namespace` to match your cluster's secret model without ever storing plaintext secrets in Git:
 
-- **GitOps (ArgoCD / Flux) with Sealed Secrets (`kubeseal`)**: Keep a single typed schema across local `.env` dev and K8s, inspect non-secret changes with `genenvs diff stage prod` before sealing, and have `genenvs` guarantee public keys stay in `ConfigMap` while secret keys go into `Secret` — then seal the generated `Secret` with `kubeseal` before committing manifests to your GitOps repo.
-- **GitOps with External Secrets Operator (ESO) / Vault**: Export only your non-secret project/keys so `genenvs kubernetes` emits a clean `ConfigMap` (without `--allow-plaintext-secrets`), while ESO/Vault injects the `Secret` in-cluster.
-- **Imperative CI / small clusters**: Pipe directly to `kubectl apply -f -` inside a protected deploy job (never commit plaintext `Secret` YAML to Git):
+### Pattern A: GitOps with External Secrets Operator / Vault / CSI (Recommended)
+
+In GitOps clusters, keep secret values completely out of your config pipeline: `genenvs` emits only the `ConfigMap`, while `renderEnv()` provides `sourceEnv` metadata so you can generate a matching `ExternalSecret` resource pointing at your secret store.
+
+1. Emit the clean `ConfigMap` (no decryption keys or `--allow-plaintext-secrets` needed, even when `secretEnv(...)` variables are unset):
 
 ```bash
-sops exec-env secrets.prod.enc.yaml \
-  'bunx genenvs kubernetes prod --project api --allow-plaintext-secrets | kubectl apply -f -'
+bunx genenvs kubernetes prod --project api --only configmap --namespace prod
 ```
 
-Example in-memory stream (piped directly to `kubeseal` or `kubectl` — never written to disk or committed):
+Output:
 
 ```yaml
 apiVersion: "v1"
 kind: "ConfigMap"
 metadata:
   name: "genenvs-api-prod"
+  namespace: "prod"
+data:
+  DB_HOST: "10.0.1.10"
+  ENV: "prod"
+```
+
+2. Generate the matching `ExternalSecret` from `renderEnv(..., { secrets: "redact" })` using `variable.secret` and `variable.sourceEnv` (populated automatically by `secretEnv(name)` or `.configure({ secret: true, sourceEnv: name })`):
+
+```ts
+import { renderEnv } from "@atoc/genenvs";
+import { config } from "./prod.env";
+
+const artifacts = renderEnv(config, {
+  generatedAt: new Date(0),
+  outputRoot: "/virtual/output",
+  projects: ["api"],
+  secrets: "redact",
+});
+
+const secretVars = new Map(
+  artifacts
+    .flatMap((artifact) => artifact.variables ?? [])
+    .filter(
+      (variable): variable is typeof variable & { sourceEnv: string } =>
+        variable.secret && Boolean(variable.sourceEnv),
+    )
+    .map((variable) => [variable.name, variable]),
+);
+
+const dataEntries = Array.from(secretVars.values()).map((variable) => ({
+  secretKey: variable.name,
+  remoteRef: { key: `prod/api/${variable.sourceEnv}` },
+}));
+
+const externalSecret = {
+  apiVersion: "external-secrets.io/v1",
+  kind: "ExternalSecret",
+  metadata: { name: "genenvs-api-prod-secrets", namespace: "prod" },
+  spec: {
+    secretStoreRef: { name: "vault-backend", kind: "ClusterSecretStore" },
+    target: { name: "genenvs-api-prod-secrets" },
+    data: dataEntries,
+  },
+};
+
+console.log(Bun.YAML.stringify(externalSecret, null, 2));
+```
+
+Output:
+
+```yaml
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: genenvs-api-prod-secrets
+  namespace: prod
+spec:
+  secretStoreRef:
+    name: vault-backend
+    kind: ClusterSecretStore
+  target:
+    name: genenvs-api-prod-secrets
+  data:
+    - secretKey: DB_PASS
+      remoteRef:
+        key: prod/api/DB_PASS
+```
+
+### Pattern B: GitOps with Sealed Secrets (`kubeseal`)
+
+Split `ConfigMap` and `Secret` generation so `ConfigMap` never sees secrets and `Secret` pipes directly into `kubeseal` in memory without touching disk:
+
+```bash
+bunx genenvs kubernetes prod --project api --only configmap --namespace prod \
+  > gitops/apps/api/configmap.yaml
+
+sops exec-env secrets.prod.enc.yaml \
+  'bunx genenvs kubernetes prod --project api --only secret --namespace prod --allow-plaintext-secrets | kubeseal --format yaml > gitops/apps/api/sealed-secret.yaml'
+```
+
+Inspect non-secret diffs across environments anytime with `bunx genenvs diff stage prod` before regenerating `configmap.yaml`.
+
+### Pattern C: Kustomize (`configMapGenerator`)
+
+If you already compose Kubernetes manifests with Kustomize, either commit the output of `--only configmap` directly as a manifest resource, or export non-secret keys to a `.env` file (`genenvs generate prod --project api-public --no-env-comments`) for `configMapGenerator` alongside cluster-managed secrets.
+
+### Pattern D: Imperative CI (`kubectl apply -f -`)
+
+For simple clusters without GitOps operators, decrypt secrets in memory inside a protected deploy job and stream both manifests directly to `kubectl` (never write plaintext `Secret` YAML to disk):
+
+```bash
+sops exec-env secrets.prod.enc.yaml \
+  'bunx genenvs kubernetes prod --project api --namespace prod --allow-plaintext-secrets | kubectl apply -f -'
+```
+
+Combined stream (`--only all`, the default):
+
+```yaml
+apiVersion: "v1"
+kind: "ConfigMap"
+metadata:
+  name: "genenvs-api-prod"
+  namespace: "prod"
 data:
   DB_HOST: "10.0.1.10"
   ENV: "prod"
@@ -42,6 +146,7 @@ apiVersion: "v1"
 kind: "Secret"
 metadata:
   name: "genenvs-api-prod-secrets"
+  namespace: "prod"
 type: "Opaque"
 stringData:
   DB_PASS: "<decrypted-in-memory-from-DB_PASS>"
@@ -134,6 +239,7 @@ sops exec-env envs/secrets.prod.enc.yaml \
 Output:
 
 ```text
+Changed working directory to: /path/to/project/envs
 Output directory set to: /path/to/project/dist
 generating env file: prod → /path/to/project/dist/.env
 ```
