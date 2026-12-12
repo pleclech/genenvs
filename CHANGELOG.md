@@ -4,6 +4,22 @@ All notable changes to `@atoc/genenvs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.1.0]
+
+### Added
+- `--only <all|configmap|secret>` and `--namespace <name>` options on `genenvs kubernetes` (`--only configmap` emits `ConfigMap` YAML without secret decryption or `--allow-plaintext-secrets`).
+- `sourceEnv?: string` metadata on `ArkEnv.meta()`, `SchemaNode.meta`, and `RenderedEnvVariable` (populated from `secretEnv(...)` or `.configure({ secret: true, sourceEnv })` for External Secrets Operator / Vault manifest generation).
+- Optional `description?: string` parameter on `secretEnv(name, description?)` and non-empty name validation in `secretEnvVar(name)`.
+- Inline `--option=value` syntax for value flags and repeatable `--project` flags in the CLI.
+
+### Fixed
+- Top-level `genenvs --help` and `genenvs -h` now display help and exit `0` instead of reporting an unknown command.
+- Unknown CLI flags now fail with `Unknown option: ...` instead of being treated as positional arguments.
+- Updated stale monorepo README link and spacing typo in `genenvs init` templates.
+
+### Documentation
+- Added `docs/secrets-with-sops.md` and `docs/delivery-adapters.md` (covering `exec`, Kubernetes ESO/Vault/`kubeseal`/Kustomize/CI patterns, RAM-backed Ansible extra-vars, and static files) and aligned `README.md` examples.
+
 ## [2.0.3]
 
 ### Documentation
