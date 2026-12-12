@@ -1,0 +1,26 @@
+default:
+  image: oven/bun:1.3.0-slim
+
+stages:
+  - deploy
+
+variables:
+  GLCRACKER_SHELL: bash
+  GLCRACKER_SHELL_TRACE: true
+  GLCRACKER_PROFILE: medium
+
+publish-genenvs:
+  stage: deploy
+  before_script:
+    - |
+      mkdir -p /root/.bun/bin
+      export PATH="/root/.bun/bin:$PATH"
+      bun --version
+      echo "@atoc:registry=https://${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/packages/npm/" > .npmrc
+      echo "//${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${NPM_TOKEN}" >> .npmrc
+  script:
+    - bun run ci:publish
+  rules:
+    - changes:
+        - .gitlab-ci.yml
+        - package.json

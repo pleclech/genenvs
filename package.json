@@ -44,8 +44,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://git-lab.atouchofcode.com/pub/libs/js",
-    "directory": "packages/genenvs"
+    "url": "https://git-lab.atouchofcode.com/pub/libs/genenvs"
   },
   "publishConfig": {
     "access": "public"

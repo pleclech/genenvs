@@ -79,7 +79,7 @@ bun add @atoc/genenvs
 Alternatively, to install from the GitLab Package Registry, add to `.npmrc`:
 
 ```ini
-@atoc:registry=https://git-lab.atouchofcode.com/api/v4/projects/148/packages/npm/
+@atoc:registry=https://git-lab.atouchofcode.com/api/v4/projects/167/packages/npm/
 ```
 
 ## Quick Start

@@ -1,6 +1,10 @@
 *
 !.gitignore
 !.npmignore
+!.gitlab-ci.yml
+!.github/
+!.github/workflows/
+!.github/workflows/**
 !package.json
 !bunfig.toml
 !biome.json
