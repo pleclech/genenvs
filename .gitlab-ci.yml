@@ -17,7 +17,7 @@ publish-genenvs:
       export PATH="/root/.bun/bin:$PATH"
       bun --version
       echo "@atoc:registry=https://${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/packages/npm/" > .npmrc
-      echo "//${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${NPM_TOKEN}" >> .npmrc
+      echo "//${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${NPM_TOKEN:-${CI_JOB_TOKEN}}" >> .npmrc
   script:
     - bun run ci:publish
   rules:
