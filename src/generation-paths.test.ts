@@ -10,7 +10,15 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { generateEnv, makeConfig, makeEnv, renderEnv, type } from "./index";
+import {
+  generateEnv,
+  makeConfig,
+  makeEnv,
+  renderEnv,
+  secretEnv,
+  secretEnvVar,
+  type,
+} from "./index";
 
 const Schema = type({ value: "unknown" });
 
@@ -472,6 +480,307 @@ describe("generation destination safety", () => {
       await expect(generate(outputRoot, invalid)).rejects.toThrow();
       expect(await readFile(target, "utf8")).toBe("keep me");
     }
+  });
+
+  test("stripPrefix unwraps scoped paths across yaml, js, toml, and env while preserving secrets and descriptions", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-strip-prefix-"));
+    const ScopedSchema = type({
+      scoring: type({
+        database: "string",
+        databases: {
+          main: {
+            host: type("string").describe("Database host"),
+            password: type("string").configure({ secret: true }),
+          },
+        },
+      }),
+    });
+    const env = makeEnv(ScopedSchema, {
+      scoring: {
+        database: "main",
+        databases: {
+          main: { host: "127.0.0.1", password: "db-secret-value" },
+        },
+      },
+    });
+
+    const config = makeConfig(
+      env,
+      {
+        project: "yaml-subkeys",
+        file: "db.yaml",
+        dirs: ["yaml"],
+        stripPrefix: ".scoring",
+        keys: [".scoring.database", ".scoring.databases"],
+      },
+      {
+        project: "js-whole",
+        file: "db.js",
+        dirs: ["js"],
+        stripPrefix: ".scoring",
+        keys: [".scoring"],
+      },
+      {
+        project: "toml-sub",
+        file: "db.toml",
+        dirs: ["toml"],
+        stripPrefix: ".scoring.databases",
+        keys: [".scoring.databases.main"],
+      },
+      {
+        project: "env-whole",
+        file: "db.env",
+        dirs: ["env"],
+        stripPrefix: ".scoring",
+        keys: [".scoring"],
+      },
+    );
+
+    const redacted = renderEnv(config, {
+      generatedAt: new Date(0),
+      outputRoot,
+      secrets: "redact",
+    });
+    const yamlArtifact = redacted.find((a) => a.project === "yaml-subkeys");
+    const jsArtifact = redacted.find((a) => a.project === "js-whole");
+    const tomlArtifact = redacted.find((a) => a.project === "toml-sub");
+    const envArtifact = redacted.find((a) => a.project === "env-whole");
+
+    expect(Bun.YAML.parse(yamlArtifact?.content ?? "")).toEqual({
+      database: "main",
+      databases: { main: { host: "127.0.0.1", password: "[REDACTED]" } },
+    });
+    expect(yamlArtifact?.content).toContain("# Database host");
+    expect(jsArtifact?.content).not.toContain("scoring:");
+    expect(jsArtifact?.content).toContain("// Database host");
+    expect(jsArtifact?.content).toContain('password: "[REDACTED]"');
+    expect(Bun.TOML.parse(tomlArtifact?.content ?? "")).toEqual({
+      main: { host: "127.0.0.1", password: "[REDACTED]" },
+    });
+    expect(envArtifact?.variables).toEqual([
+      { name: "DATABASE", value: "main", secret: false },
+      { name: "DATABASES_MAIN_HOST", value: "127.0.0.1", secret: false },
+      { name: "DATABASES_MAIN_PASSWORD", value: "[REDACTED]", secret: true },
+    ]);
+
+    expect(() =>
+      renderEnv(config, {
+        generatedAt: new Date(0),
+        outputRoot,
+        projects: ["js-whole"],
+        secrets: "error",
+      }),
+    ).toThrow(/secret field <scoring\.databases\.main\.password>/);
+  });
+
+  test("stripPrefix rejects mismatched prefixes and leaf targets", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-strip-invalid-"));
+    const ScopedSchema = type({
+      other: "string",
+      scoring: { label: "string" },
+    });
+    const env = makeEnv(ScopedSchema, {
+      other: "x",
+      scoring: { label: "y" },
+    });
+
+    expect(() =>
+      renderEnv(
+        makeConfig(env, {
+          file: "a.yaml",
+          dirs: ["."],
+          stripPrefix: ".scoring",
+          keys: [".other"],
+        }),
+        { generatedAt: new Date(0), outputRoot },
+      ),
+    ).toThrow(/does not match stripPrefix/);
+
+    expect(() =>
+      renderEnv(
+        makeConfig(env, {
+          file: "b.yaml",
+          dirs: ["."],
+          stripPrefix: ".scoring.label",
+          keys: [".scoring.label"],
+        }),
+        { generatedAt: new Date(0), outputRoot },
+      ),
+    ).toThrow(/cannot strip leaf key/);
+  });
+
+  test("secretEnv and secretEnvVar redact when unset and fail closed on include", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-secret-env-"));
+    const envKey = "GENENVS_TEST_SECRET_API_KEY";
+    const original = process.env[envKey];
+    delete process.env[envKey];
+
+    try {
+      const SecretSchema = type({
+        publicName: "string",
+        apiKey: secretEnv(envKey),
+        explicitKey: type("string")
+          .configure({ secret: true })
+          .default(secretEnvVar(envKey)),
+      });
+      const config = makeConfig(makeEnv(SecretSchema, { publicName: "app" }), {
+        file: "config.env",
+        dirs: ["."],
+        keys: [".publicName", ".apiKey", ".explicitKey"],
+      });
+
+      expect(() =>
+        renderEnv(config, {
+          generatedAt: new Date(0),
+          outputRoot,
+          secrets: "error",
+        }),
+      ).toThrow(/requires an explicit rendering policy/);
+
+      const [redacted] = renderEnv(config, {
+        generatedAt: new Date(0),
+        noEnvComments: true,
+        outputRoot,
+        secrets: "redact",
+      });
+      expect(redacted.content).toBe(
+        'PUBLICNAME="app"\nAPIKEY="[REDACTED]"\nEXPLICITKEY="[REDACTED]"\n',
+      );
+
+      expect(() =>
+        renderEnv(config, {
+          generatedAt: new Date(0),
+          outputRoot,
+          secrets: "include",
+        }),
+      ).toThrow(
+        `required secret environment variable <${envKey}> for field <apiKey> is not set`,
+      );
+
+      process.env[envKey] = "";
+      const emptyConfig = makeConfig(
+        makeEnv(SecretSchema, { publicName: "app" }),
+        {
+          file: "config.env",
+          dirs: ["."],
+          keys: [".publicName", ".apiKey"],
+        },
+      );
+      expect(() =>
+        renderEnv(emptyConfig, {
+          generatedAt: new Date(0),
+          outputRoot,
+          secrets: "include",
+        }),
+      ).toThrow(
+        `required secret environment variable <${envKey}> for field <apiKey> is not set`,
+      );
+
+      process.env[envKey] = "real-secret-value";
+      const resolvedConfig = makeConfig(
+        makeEnv(SecretSchema, { publicName: "app" }),
+        {
+          file: "config.env",
+          dirs: ["."],
+          keys: [".publicName", ".apiKey", ".explicitKey"],
+        },
+      );
+      const [included] = renderEnv(resolvedConfig, {
+        generatedAt: new Date(0),
+        noEnvComments: true,
+        outputRoot,
+        secrets: "include",
+      });
+      expect(included.content).toBe(
+        'PUBLICNAME="app"\nAPIKEY="real-secret-value"\nEXPLICITKEY="real-secret-value"\n',
+      );
+    } finally {
+      if (original === undefined) {
+        delete process.env[envKey];
+      } else {
+        process.env[envKey] = original;
+      }
+    }
+  });
+
+  test("secretEnvVar without configure({ secret: true }) still redacts content and variables and rejects error policy", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-secret-var-only-"));
+    const envKey = "GENENVS_TEST_UNMARKED_SECRET";
+    const original = process.env[envKey];
+    delete process.env[envKey];
+
+    try {
+      const UnmarkedSchema = type({
+        host: "string",
+        token: type("string").default(secretEnvVar(envKey)),
+      });
+      const config = makeConfig(
+        makeEnv(UnmarkedSchema, { host: "localhost" }),
+        {
+          file: "config.env",
+          dirs: ["."],
+          keys: [".host", ".token"],
+        },
+      );
+
+      expect(() =>
+        renderEnv(config, {
+          generatedAt: new Date(0),
+          outputRoot,
+          secrets: "error",
+        }),
+      ).toThrow(/requires an explicit rendering policy/);
+
+      const [redacted] = renderEnv(config, {
+        generatedAt: new Date(0),
+        noEnvComments: true,
+        outputRoot,
+        secrets: "redact",
+      });
+      expect(redacted.content).toBe('HOST="localhost"\nTOKEN="[REDACTED]"\n');
+      expect(redacted.variables).toEqual([
+        { name: "HOST", value: "localhost", secret: false },
+        { name: "TOKEN", value: "[REDACTED]", secret: true },
+      ]);
+    } finally {
+      if (original === undefined) {
+        delete process.env[envKey];
+      } else {
+        process.env[envKey] = original;
+      }
+    }
+  });
+
+  test("stripPrefix redacts child keys when an entire stripped subtree is marked secret", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-strip-secret-obj-"));
+    const SecretObjSchema = type({
+      scoring: type({
+        user: "string",
+        password: "string",
+      }).configure({ secret: true }),
+    });
+    const config = makeConfig(
+      makeEnv(SecretObjSchema, {
+        scoring: { user: "adm", password: "top-secret-password" },
+      }),
+      {
+        file: "db.yaml",
+        dirs: ["."],
+        stripPrefix: ".scoring",
+        keys: [".scoring"],
+      },
+    );
+
+    const [redacted] = renderEnv(config, {
+      generatedAt: new Date(0),
+      outputRoot,
+      secrets: "redact",
+    });
+    expect(Bun.YAML.parse(redacted.content)).toEqual({
+      user: "[REDACTED]",
+      password: "[REDACTED]",
+    });
+    expect(redacted.content).not.toContain("top-secret-password");
   });
 });
 

@@ -23,10 +23,11 @@ type CommandResult = {
 async function run(
   command: string[],
   cwd = PACKAGE_DIR,
+  env?: Record<string, string | undefined>,
 ): Promise<CommandResult> {
   const subprocess = Bun.spawn(command, {
     cwd,
-    env: process.env,
+    env: env ? { ...process.env, ...env } : process.env,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -38,8 +39,12 @@ async function run(
   return { exitCode, stdout, stderr };
 }
 
-function runCli(args: string[], cwd = PACKAGE_DIR): Promise<CommandResult> {
-  return run([process.execPath, CLI_ENTRY, ...args], cwd);
+function runCli(
+  args: string[],
+  cwd = PACKAGE_DIR,
+  env?: Record<string, string | undefined>,
+): Promise<CommandResult> {
+  return run([process.execPath, CLI_ENTRY, ...args], cwd, env);
 }
 
 async function pathExists(file: string): Promise<boolean> {
@@ -831,5 +836,124 @@ export const config = makeConfig(makeEnv(Schema, { value: "safe" }), {
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr).toContain("symbolic link");
     expect(await pathExists(path.join(outsideRoot, "base.env.ts"))).toBe(false);
+  });
+
+  test("check succeeds with unset secretEnv and generate/manifest enforce plaintext opt-in", async () => {
+    const projectDir = await mkdtemp(
+      path.join(tmpdir(), "genenvs-secretenv-cli-"),
+    );
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    const envVarName = "GENENVS_CLI_TEST_SECRET";
+    await writeFile(
+      path.join(projectDir, "stage.env.ts"),
+      `
+import { makeConfig, makeEnv, secretEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({
+  host: "string",
+  token: secretEnv(${JSON.stringify(envVarName)}),
+});
+export const config = makeConfig(
+  makeEnv(Schema, { host: "stage.internal" }),
+  { project: "api", file: "config.env", dirs: ["api"], keys: [".host", ".token"] },
+);
+`,
+    );
+
+    const checked = await runCli(["check", "--cwd", projectDir], PACKAGE_DIR, {
+      [envVarName]: undefined,
+    });
+    expect(checked.exitCode).toBe(0);
+    expect(checked.stdout).toContain("✓ stage");
+
+    const redactedManifest = await runCli(
+      ["manifest", "stage", "--cwd", projectDir],
+      PACKAGE_DIR,
+      { [envVarName]: "cli-super-secret" },
+    );
+    expect(redactedManifest.exitCode).toBe(0);
+    expect(JSON.parse(redactedManifest.stdout).artifacts[0].content).toBe(
+      'HOST="stage.internal"\nTOKEN="[REDACTED]"\n',
+    );
+    expect(redactedManifest.stdout).not.toContain("cli-super-secret");
+
+    const missingSecretGenerate = await runCli(
+      [
+        "generate",
+        "stage",
+        "--cwd",
+        projectDir,
+        "--allow-plaintext-secrets",
+        "--no-env-comments",
+      ],
+      PACKAGE_DIR,
+      { [envVarName]: undefined },
+    );
+    expect(missingSecretGenerate.exitCode).not.toBe(0);
+    expect(missingSecretGenerate.stderr).toContain(
+      `required secret environment variable <${envVarName}>`,
+    );
+    expect(await pathExists(path.join(projectDir, "api/config.env"))).toBe(
+      false,
+    );
+
+    const plainManifest = await runCli(
+      ["manifest", "stage", "--cwd", projectDir, "--allow-plaintext-secrets"],
+      PACKAGE_DIR,
+      { [envVarName]: "cli-super-secret" },
+    );
+    expect(plainManifest.exitCode).toBe(0);
+    expect(JSON.parse(plainManifest.stdout).artifacts[0].content).toBe(
+      'HOST="stage.internal"\nTOKEN="cli-super-secret"\n',
+    );
+  });
+
+  test("diff emits unified hunk headers and omits distant unchanged lines", async () => {
+    const projectDir = await mkdtemp(path.join(tmpdir(), "genenvs-hunk-diff-"));
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "base.env.ts"),
+      `
+import { makeConfig, makeEnv, type } from ${JSON.stringify(packageUrl)};
+export const Schema = type({
+  a01: "string", a02: "string", a03: "string", a04: "string", a05: "string",
+  a06: "string", a07: "string", a08: "string", a09: "string", a10: "string",
+  secret: type("string").configure({ secret: true }),
+});
+export const baseEnv = makeEnv(Schema, {
+  a01: "1", a02: "2", a03: "3", a04: "4", a05: "5",
+  a06: "6", a07: "7", a08: "8", a09: "9", a10: "10",
+  secret: "left-secret",
+});
+export const config = makeConfig(baseEnv, {
+  project: "api",
+  file: "config.env",
+  dirs: ["api"],
+  keys: [".a01", ".a02", ".a03", ".a04", ".a05", ".a06", ".a07", ".a08", ".a09", ".a10", ".secret"],
+});
+`,
+    );
+    for (const [name, a09, secret] of [
+      ["stage", "9-stage", "stage-secret"],
+      ["prod", "9-prod", "prod-secret"],
+    ]) {
+      await writeFile(
+        path.join(projectDir, `${name}.env.ts`),
+        `
+import { makeEnv } from ${JSON.stringify(packageUrl)};
+import { Schema, baseEnv, config } from "./base.env.ts";
+config.setEnv(makeEnv(Schema, baseEnv, { a09: ${JSON.stringify(a09)}, secret: ${JSON.stringify(secret)} }));
+export { config };
+`,
+      );
+    }
+
+    const result = await runCli(["diff", "stage", "prod", "--cwd", projectDir]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toContain("@@ -");
+    expect(result.stdout).toContain('-A09="9-stage"');
+    expect(result.stdout).toContain('+A09="9-prod"');
+    expect(result.stdout).not.toContain('A01="1"');
+    expect(result.stdout).not.toContain("stage-secret");
+    expect(result.stdout).not.toContain("prod-secret");
   });
 });

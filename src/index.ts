@@ -3,7 +3,7 @@
 import { chmod, lstat, mkdir, rename, rm, stat } from "node:fs/promises";
 
 import path from "node:path";
-import { ArkErrors } from "arktype";
+import { ArkErrors, type } from "arktype";
 import { Glob } from "bun";
 import _ from "lodash";
 import { envValueToString, serializeEnvObject } from "./env";
@@ -19,7 +19,7 @@ declare global {
   }
 }
 
-export { ArkErrors, type } from "arktype";
+export { ArkErrors, type };
 
 /**
  * Utility type that flattens an object type by removing intersection types
@@ -79,6 +79,8 @@ type ExportConfig<T extends string> = {
   header?: string;
   /** Optional prefix for environment variables */
   prefix?: string;
+  /** Optional dot-notation prefix to strip from exported keys in generated output */
+  stripPrefix?: T;
 };
 
 export type ExportEnvSchema = Record<string, unknown> & {
@@ -162,6 +164,81 @@ export function envVar(
   defaultValue: string | number | boolean,
 ): () => string | number | boolean {
   return () => getEnvVar(name, defaultValue);
+}
+
+const MISSING_SECRET_PREFIX = "\0__GENENVS_MISSING_SECRET__:";
+
+function isMissingSecret(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith(MISSING_SECRET_PREFIX);
+}
+
+function getMissingSecretEnvName(marker: string): string {
+  return marker.slice(MISSING_SECRET_PREFIX.length);
+}
+
+function hasMissingSecret(
+  value: unknown,
+  seen: Set<object> = new Set(),
+): boolean {
+  if (isMissingSecret(value)) return true;
+  if (value === null || typeof value !== "object" || value instanceof Date) {
+    return false;
+  }
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => hasMissingSecret(item, seen));
+  }
+  return Object.values(value).some((child) => hasMissingSecret(child, seen));
+}
+
+function assertNoMissingSecrets(
+  value: unknown,
+  currentPath: readonly string[],
+  seen: Set<object> = new Set(),
+): void {
+  if (isMissingSecret(value)) {
+    const envName = getMissingSecretEnvName(value);
+    throw new Error(
+      `required secret environment variable <${envName}> for field <${currentPath.join(".")}> is not set`,
+    );
+  }
+  if (value === null || typeof value !== "object" || value instanceof Date) {
+    return;
+  }
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      assertNoMissingSecrets(item, currentPath, seen);
+    }
+    return;
+  }
+  for (const [key, child] of Object.entries(value)) {
+    assertNoMissingSecrets(child, [...currentPath, key], seen);
+  }
+}
+
+/**
+ * Creates a lazy required secret environment variable getter.
+ * Resolves to process.env[name] when non-empty; otherwise emits an internal
+ * marker that is redacted in preview/diff/check/manifest and fails closed when
+ * plaintext secret rendering is requested.
+ */
+export function secretEnvVar(name: string): () => string {
+  return () => {
+    const val = process.env[name];
+    return val !== undefined && val !== ""
+      ? val
+      : `${MISSING_SECRET_PREFIX}${name}`;
+  };
+}
+
+/**
+ * Defines a required secret string schema field backed by process.env[name].
+ */
+export function secretEnv(name: string) {
+  return type("string").configure({ secret: true }).default(secretEnvVar(name));
 }
 
 /**
@@ -561,6 +638,7 @@ function redactSecretValue(
   secretPaths: readonly { segments: readonly string[] }[],
 ): unknown {
   if (
+    isMissingSecret(value) ||
     secretPaths.some(({ segments }) => pathStartsWith(currentPath, segments))
   ) {
     return "[REDACTED]";
@@ -569,12 +647,10 @@ function redactSecretValue(
   const descendantSecrets = secretPaths.filter(({ segments }) =>
     pathStartsWith(segments, currentPath),
   );
-  if (
-    descendantSecrets.length === 0 ||
-    value === null ||
-    typeof value !== "object" ||
-    value instanceof Date
-  ) {
+  if (descendantSecrets.length === 0 && !hasMissingSecret(value)) {
+    return value;
+  }
+  if (value === null || typeof value !== "object" || value instanceof Date) {
     return value;
   }
 
@@ -627,11 +703,13 @@ function collectRenderedEnvVariables(
   if (variables.has(name)) {
     throw new Error(`duplicate ENV key <${name}>`);
   }
-  const secret = secretPaths.some(
-    ({ segments }) =>
-      pathStartsWith(valuePath, segments) ||
-      pathStartsWith(segments, valuePath),
-  );
+  const secret =
+    hasMissingSecret(value) ||
+    secretPaths.some(
+      ({ segments }) =>
+        pathStartsWith(valuePath, segments) ||
+        pathStartsWith(segments, valuePath),
+    );
   variables.set(name, {
     name,
     value:
@@ -741,6 +819,30 @@ export function renderEnv<T extends ExportEnvSchema>(
     }
 
     const keys = minimizeKeys(config.keys);
+    const stripSegments = config.stripPrefix
+      ? config.stripPrefix.split(".").filter((p) => p !== "")
+      : [];
+    const unsafeStripSegment = stripSegments.find((segment) =>
+      ["__proto__", "constructor", "prototype"].includes(segment),
+    );
+    if (unsafeStripSegment) {
+      throw new Error(
+        `unsafe path segment <${unsafeStripSegment}> in stripPrefix <${config.stripPrefix}>`,
+      );
+    }
+    const stripDotPrefix =
+      stripSegments.length > 0 ? `${stripSegments.join(".")}.` : "";
+    const scopedDescriptions =
+      stripDotPrefix === ""
+        ? descriptions
+        : Object.fromEntries(
+            Object.entries(descriptions)
+              .filter(([descPath]) => descPath.startsWith(stripDotPrefix))
+              .map(([descPath, meta]) => [
+                descPath.slice(stripDotPrefix.length),
+                meta,
+              ]),
+          );
 
     for (const dir of config.dirs) {
       if (path.isAbsolute(dir)) {
@@ -821,75 +923,172 @@ export function renderEnv<T extends ExportEnvSchema>(
             pathStartsWith(cleanPaths, segments) ||
             pathStartsWith(segments, cleanPaths),
         );
-        if (selectedSecret && secrets === "error") {
+        const selectedValue = getValueFromPath(_config.env, [...cleanPaths]);
+        const containsMissingSecret = hasMissingSecret(selectedValue);
+        if ((selectedSecret || containsMissingSecret) && secrets === "error") {
           throw new Error(
-            `secret field <${selectedSecret.path}> requires an explicit rendering policy`,
+            `secret field <${selectedSecret?.path ?? cleanPaths.join(".")}> requires an explicit rendering policy`,
           );
         }
-        const selectedValue = getValueFromPath(_config.env, [...cleanPaths]);
+        if (secrets === "include") {
+          assertNoMissingSecrets(selectedValue, cleanPaths);
+        }
         const value =
-          selectedSecret && secrets === "redact"
+          (selectedSecret || containsMissingSecret) && secrets === "redact"
             ? redactSecretValue(selectedValue, cleanPaths, secretPaths)
             : selectedValue;
-        switch (fileType) {
-          case "JS":
-          case "TS":
-            {
-              if (!jsObject) jsObject = {};
-              let childObject = jsObject;
-              const lastKey = cleanPaths.pop();
-              for (const objPath of cleanPaths) {
-                const nextObject = (childObject[objPath] ?? {}) as Record<
-                  string,
-                  unknown
-                >;
-                childObject[objPath] = nextObject;
-                childObject = nextObject;
-              }
-              childObject[lastKey as keyof typeof childObject] = value;
-            }
-            break;
-          case "ENV":
-            envEntries.push([cleanPaths.join("_"), value]);
-            collectRenderedEnvVariables(
-              selectedValue,
-              cleanPaths,
-              cleanPaths,
-              config.prefix,
-              secretPaths,
-              secrets,
-              variables as Map<string, RenderedEnvVariable>,
+
+        const emitEntries: Array<{
+          outputPaths: string[];
+          valuePath: string[];
+          selected: unknown;
+          rendered: unknown;
+        }> = [];
+
+        if (stripSegments.length > 0) {
+          if (!pathStartsWith(cleanPaths, stripSegments)) {
+            throw new Error(
+              `export key <${key}> does not match stripPrefix <${config.stripPrefix}>`,
             );
-            break;
-          case "YAML":
-            {
-              if (!yamlObject) yamlObject = {};
-              let childObject = yamlObject;
-              const lastKey = cleanPaths.pop();
-              for (const objPath of cleanPaths) {
-                const nextObject = (childObject[objPath] ?? {}) as Record<
-                  string,
-                  unknown
-                >;
-                childObject[objPath] = nextObject;
-                childObject = nextObject;
-              }
-              childObject[lastKey as keyof typeof childObject] = value;
+          }
+          if (cleanPaths.length === stripSegments.length) {
+            if (
+              selectedValue === null ||
+              typeof selectedValue !== "object" ||
+              Array.isArray(selectedValue) ||
+              selectedValue instanceof Date
+            ) {
+              throw new Error(
+                `stripPrefix <${config.stripPrefix}> cannot strip leaf key <${key}>`,
+              );
             }
-            break;
-          case "TOML":
-            {
-              if (!tomlObject) tomlObject = {};
-              let current = tomlObject;
-              const lastKey = cleanPaths[cleanPaths.length - 1];
-              const parentPaths = cleanPaths.slice(0, -1);
-              for (const objPath of parentPaths) {
-                current[objPath] = current[objPath] || {};
-                current = current[objPath] as Record<string, unknown>;
+            const rawRecord = selectedValue as Record<string, unknown>;
+            if (value === "[REDACTED]") {
+              for (const [childKey, childSelected] of Object.entries(
+                rawRecord,
+              )) {
+                if (
+                  ["__proto__", "constructor", "prototype"].includes(childKey)
+                ) {
+                  throw new Error(
+                    `unsafe path segment <${childKey}> in export key <${key}>`,
+                  );
+                }
+                emitEntries.push({
+                  outputPaths: [childKey],
+                  valuePath: [...cleanPaths, childKey],
+                  selected: childSelected,
+                  rendered: "[REDACTED]",
+                });
               }
-              current[lastKey] = value;
+            } else {
+              if (
+                value === null ||
+                typeof value !== "object" ||
+                Array.isArray(value) ||
+                value instanceof Date
+              ) {
+                throw new Error(
+                  `stripPrefix <${config.stripPrefix}> cannot strip leaf key <${key}>`,
+                );
+              }
+              for (const [childKey, childRendered] of Object.entries(value)) {
+                if (
+                  ["__proto__", "constructor", "prototype"].includes(childKey)
+                ) {
+                  throw new Error(
+                    `unsafe path segment <${childKey}> in export key <${key}>`,
+                  );
+                }
+                emitEntries.push({
+                  outputPaths: [childKey],
+                  valuePath: [...cleanPaths, childKey],
+                  selected: rawRecord[childKey],
+                  rendered: childRendered,
+                });
+              }
             }
-            break;
+          } else {
+            emitEntries.push({
+              outputPaths: cleanPaths.slice(stripSegments.length),
+              valuePath: cleanPaths,
+              selected: selectedValue,
+              rendered: value,
+            });
+          }
+        } else {
+          emitEntries.push({
+            outputPaths: cleanPaths,
+            valuePath: cleanPaths,
+            selected: selectedValue,
+            rendered: value,
+          });
+        }
+
+        for (const entry of emitEntries) {
+          const outPaths = [...entry.outputPaths];
+          switch (fileType) {
+            case "JS":
+            case "TS":
+              {
+                if (!jsObject) jsObject = {};
+                let childObject = jsObject;
+                const lastKey = outPaths.pop();
+                for (const objPath of outPaths) {
+                  const nextObject = (childObject[objPath] ?? {}) as Record<
+                    string,
+                    unknown
+                  >;
+                  childObject[objPath] = nextObject;
+                  childObject = nextObject;
+                }
+                childObject[lastKey as keyof typeof childObject] =
+                  entry.rendered;
+              }
+              break;
+            case "ENV":
+              envEntries.push([outPaths.join("_"), entry.rendered]);
+              collectRenderedEnvVariables(
+                entry.selected,
+                entry.valuePath,
+                outPaths,
+                config.prefix,
+                secretPaths,
+                secrets,
+                variables as Map<string, RenderedEnvVariable>,
+              );
+              break;
+            case "YAML":
+              {
+                if (!yamlObject) yamlObject = {};
+                let childObject = yamlObject;
+                const lastKey = outPaths.pop();
+                for (const objPath of outPaths) {
+                  const nextObject = (childObject[objPath] ?? {}) as Record<
+                    string,
+                    unknown
+                  >;
+                  childObject[objPath] = nextObject;
+                  childObject = nextObject;
+                }
+                childObject[lastKey as keyof typeof childObject] =
+                  entry.rendered;
+              }
+              break;
+            case "TOML":
+              {
+                if (!tomlObject) tomlObject = {};
+                let current = tomlObject;
+                const lastKey = outPaths[outPaths.length - 1];
+                const parentPaths = outPaths.slice(0, -1);
+                for (const objPath of parentPaths) {
+                  current[objPath] = current[objPath] || {};
+                  current = current[objPath] as Record<string, unknown>;
+                }
+                current[lastKey] = entry.rendered;
+              }
+              break;
+          }
         }
       }
 
@@ -898,7 +1097,7 @@ export function renderEnv<T extends ExportEnvSchema>(
         const serialized = serializeObject(jsObject, {
           format: fileType,
           indent: fileIndent,
-          descriptions,
+          descriptions: scopedDescriptions,
         });
         if (serialized.trim() !== "") {
           output.push(serialized, "\n");
@@ -910,7 +1109,7 @@ export function renderEnv<T extends ExportEnvSchema>(
           format: "ENV",
           indent: "",
           prefix: config.prefix,
-          descriptions,
+          descriptions: scopedDescriptions,
           noComments: noEnvComments,
         });
         output.push(serialized, "\n");
@@ -920,7 +1119,7 @@ export function renderEnv<T extends ExportEnvSchema>(
         const serialized = serializeObject(yamlObject, {
           format: "YAML",
           indent: "",
-          descriptions,
+          descriptions: scopedDescriptions,
         });
         if (serialized.trim() !== "") {
           output.push(serialized, "\n");
@@ -932,7 +1131,7 @@ export function renderEnv<T extends ExportEnvSchema>(
         const serialized = serializeObject(tomlObject, {
           format: "TOML",
           indent: "",
-          descriptions,
+          descriptions: scopedDescriptions,
         });
         if (serialized.trim() !== "") {
           output.push(serialized, "\n");
@@ -1227,6 +1426,7 @@ async function printEnvironmentManifest(
   envName: string,
   baseDir: string,
   projects?: readonly string[],
+  allowPlaintextSecrets = false,
 ): Promise<void> {
   const loaded = await loadEnvironmentForCli(envName, baseDir);
 
@@ -1237,7 +1437,7 @@ async function printEnvironmentManifest(
       noEnvComments: true,
       outputRoot: baseDir,
       projects,
-      secrets: "redact",
+      secrets: allowPlaintextSecrets ? "include" : "redact",
       sourceModulePath: loaded.modulePath,
     })
       .map((artifact) => ({
@@ -1440,11 +1640,209 @@ async function executeWithEnvironment(
   return await child.exited;
 }
 
-function printDiffContent(prefix: "-" | "+", content: string): void {
-  const lines = content.endsWith("\n")
+function splitLinesForDiff(content: string): string[] {
+  if (content === "") return [];
+  return content.endsWith("\n")
     ? content.slice(0, -1).split("\n")
     : content.split("\n");
-  for (const line of lines) console.log(`${prefix}${line}`);
+}
+
+function printDiffContent(prefix: "-" | "+", content: string): void {
+  for (const line of splitLinesForDiff(content)) {
+    console.log(`${prefix}${line}`);
+  }
+}
+
+type DiffOp = {
+  kind: "equal" | "delete" | "insert";
+  line: string;
+  leftLine: number;
+  rightLine: number;
+};
+
+function computeDiffOps(
+  leftLines: readonly string[],
+  rightLines: readonly string[],
+): DiffOp[] {
+  let prefixLen = 0;
+  const maxPrefix = Math.min(leftLines.length, rightLines.length);
+  while (
+    prefixLen < maxPrefix &&
+    leftLines[prefixLen] === rightLines[prefixLen]
+  ) {
+    prefixLen++;
+  }
+
+  let suffixLen = 0;
+  const maxSuffix = Math.min(
+    leftLines.length - prefixLen,
+    rightLines.length - prefixLen,
+  );
+  while (
+    suffixLen < maxSuffix &&
+    leftLines[leftLines.length - 1 - suffixLen] ===
+      rightLines[rightLines.length - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+
+  const ops: DiffOp[] = [];
+  for (let i = 0; i < prefixLen; i++) {
+    ops.push({
+      kind: "equal",
+      line: leftLines[i],
+      leftLine: i + 1,
+      rightLine: i + 1,
+    });
+  }
+
+  const midLeft = leftLines.slice(prefixLen, leftLines.length - suffixLen);
+  const midRight = rightLines.slice(prefixLen, rightLines.length - suffixLen);
+  const n = midLeft.length;
+  const m = midRight.length;
+
+  if ((n + 1) * (m + 1) > 2_000_000) {
+    for (let i = 0; i < n; i++) {
+      ops.push({
+        kind: "delete",
+        line: midLeft[i],
+        leftLine: prefixLen + i + 1,
+        rightLine: prefixLen,
+      });
+    }
+    for (let j = 0; j < m; j++) {
+      ops.push({
+        kind: "insert",
+        line: midRight[j],
+        leftLine: prefixLen + n,
+        rightLine: prefixLen + j + 1,
+      });
+    }
+  } else {
+    const dp = new Int32Array((n + 1) * (m + 1));
+    const stride = m + 1;
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        if (midLeft[i] === midRight[j]) {
+          dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)] + 1;
+        } else {
+          const down = dp[(i + 1) * stride + j];
+          const right = dp[i * stride + (j + 1)];
+          dp[i * stride + j] = down >= right ? down : right;
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (midLeft[i] === midRight[j]) {
+        ops.push({
+          kind: "equal",
+          line: midLeft[i],
+          leftLine: prefixLen + i + 1,
+          rightLine: prefixLen + j + 1,
+        });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+        ops.push({
+          kind: "delete",
+          line: midLeft[i],
+          leftLine: prefixLen + i + 1,
+          rightLine: prefixLen + j,
+        });
+        i++;
+      } else {
+        ops.push({
+          kind: "insert",
+          line: midRight[j],
+          leftLine: prefixLen + i,
+          rightLine: prefixLen + j + 1,
+        });
+        j++;
+      }
+    }
+    while (i < n) {
+      ops.push({
+        kind: "delete",
+        line: midLeft[i],
+        leftLine: prefixLen + i + 1,
+        rightLine: prefixLen + j,
+      });
+      i++;
+    }
+    while (j < m) {
+      ops.push({
+        kind: "insert",
+        line: midRight[j],
+        leftLine: prefixLen + i,
+        rightLine: prefixLen + j + 1,
+      });
+      j++;
+    }
+  }
+
+  for (let k = 0; k < suffixLen; k++) {
+    const li = leftLines.length - suffixLen + k;
+    const ri = rightLines.length - suffixLen + k;
+    ops.push({
+      kind: "equal",
+      line: leftLines[li],
+      leftLine: li + 1,
+      rightLine: ri + 1,
+    });
+  }
+
+  return ops;
+}
+
+function printUnifiedHunkDiff(
+  leftContent: string,
+  rightContent: string,
+  context = 3,
+): void {
+  const ops = computeDiffOps(
+    splitLinesForDiff(leftContent),
+    splitLinesForDiff(rightContent),
+  );
+  const changedIndices: number[] = [];
+  for (let idx = 0; idx < ops.length; idx++) {
+    if (ops[idx].kind !== "equal") changedIndices.push(idx);
+  }
+  if (changedIndices.length === 0) return;
+
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (const idx of changedIndices) {
+    const start = Math.max(0, idx - context);
+    const end = Math.min(ops.length - 1, idx + context);
+    const prev = ranges[ranges.length - 1];
+    if (prev && start <= prev.end + 1) {
+      prev.end = end;
+    } else {
+      ranges.push({ start, end });
+    }
+  }
+
+  for (const range of ranges) {
+    const slice = ops.slice(range.start, range.end + 1);
+    const leftCount = slice.filter((op) => op.kind !== "insert").length;
+    const rightCount = slice.filter((op) => op.kind !== "delete").length;
+    const firstLeft = slice.find((op) => op.kind !== "insert");
+    const firstRight = slice.find((op) => op.kind !== "delete");
+    const leftStart =
+      leftCount === 0 ? slice[0].leftLine : (firstLeft?.leftLine ?? 1);
+    const rightStart =
+      rightCount === 0 ? slice[0].rightLine : (firstRight?.rightLine ?? 1);
+    console.log(
+      `@@ -${leftStart},${leftCount} +${rightStart},${rightCount} @@`,
+    );
+    for (const op of slice) {
+      const prefix =
+        op.kind === "equal" ? " " : op.kind === "delete" ? "-" : "+";
+      console.log(`${prefix}${op.line}`);
+    }
+  }
 }
 
 async function diffEnvironments(
@@ -1480,8 +1878,12 @@ async function diffEnvironments(
     console.log(
       `+++ ${rightContent === undefined ? "/dev/null" : `${rightEnvName}:${artifactPath}`}`,
     );
-    if (leftContent !== undefined) printDiffContent("-", leftContent);
-    if (rightContent !== undefined) printDiffContent("+", rightContent);
+    if (leftContent !== undefined && rightContent !== undefined) {
+      printUnifiedHunkDiff(leftContent, rightContent);
+    } else {
+      if (leftContent !== undefined) printDiffContent("-", leftContent);
+      if (rightContent !== undefined) printDiffContent("+", rightContent);
+    }
   }
 
   return changed;
@@ -1511,7 +1913,7 @@ async function checkEnvironments(
         generatedAt: new Date(0),
         outputRoot: baseDir,
         projects,
-        secrets: "include",
+        secrets: "redact",
         sourceModulePath: loaded.modulePath,
       });
       for (const renderedFile of renderedFiles) {
@@ -1602,7 +2004,7 @@ Commands:
   generate <env-name>    Generate environment configuration files
   check                  Validate all environment configurations
   diff <left> <right>    Compare two environments with secrets redacted
-  manifest <env-name>    Print a deterministic redacted JSON manifest
+  manifest <env-name>    Print a deterministic JSON manifest (redacted by default)
   kubernetes <env-name>  Print Kubernetes ConfigMap and Secret YAML
   exec <env-name> -- <command...>
                          Run a command with generated environment variables
@@ -1626,6 +2028,8 @@ Examples:
   genenvs check                         Validate every environment
   genenvs diff local prod               Compare local and prod safely
   genenvs manifest prod                 Print redacted artifacts as JSON
+  genenvs manifest prod --allow-plaintext-secrets
+                                         Print artifacts with plaintext secrets as JSON
   genenvs kubernetes prod --project api --allow-plaintext-secrets
                                          Print Kubernetes resources as YAML
   genenvs exec local --project api --allow-plaintext-secrets -- bun run start
@@ -2132,6 +2536,7 @@ async function runCli() {
           command.args[0],
           process.cwd(),
           command.options.projects,
+          command.options.allowPlaintextSecrets,
         );
         break;
       case "kubernetes":

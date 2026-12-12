@@ -147,6 +147,8 @@ genenvs generate local --cwd ./my-project
 Use `type` from `arktype` to define your configuration schema:
 
 ```typescript
+import { envVar, secretEnv, type } from "@atoc/genenvs";
+
 const AppSchema = type({
     // Simple types with defaults
     port: type("number.integer").default(3000),
@@ -162,6 +164,9 @@ const AppSchema = type({
 
     // Secret metadata controls rendering; it does not encrypt or store values
     apiToken: type("string").configure({ secret: true }),
+
+    // Or bind a required secret directly from process.env (redacted in check/diff/manifest, fails closed on plaintext output when unset)
+    dbPass: secretEnv("DB_PASS"),
 });
 ```
 
@@ -195,6 +200,15 @@ const config = makeConfig(env, {
     
     // Optional header for the generated file
     header: "Generated configuration - DO NOT EDIT",
+});
+
+// Two projects with overlapping top-level keys (e.g. `database`) can share one schema via `stripPrefix`
+const scoringConfig = makeConfig(env, {
+    project: "scoring",
+    file: "db.yaml",
+    dirs: ["./config/scoring"],
+    stripPrefix: ".scoring",
+    keys: [".scoring.database", ".scoring.host"],
 });
 ```
 
@@ -252,6 +266,8 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
 - `renderEnv(config, options)`: Validates and renders ordered `{ path, content, project, format, variables? }` artifacts without writing files
 - `type(definition)`: Defines schema types using arktype syntax (imported from `arktype`)
 - `envVar(name, default?)`: References environment variables with optional defaults
+- `secretEnvVar(name)`: References a required secret environment variable (redacted in previews/diff/check/manifest, fails closed on plaintext render when unset)
+- `secretEnv(name)`: Shorthand ArkType schema field `type("string").configure({ secret: true }).default(secretEnvVar(name))`
 
 Use `renderEnv` when another adapter will deliver the configuration, such as an
 HTTP response, container integration, or deployment manifest:
@@ -284,6 +300,7 @@ The redaction marker is `[REDACTED]`.
 - `files`: Optional additional filenames using the same export settings
 - `project`: Optional project name used by CLI filtering
 - `prefix`: Optional prefix for flattened `.env` variable names
+- `stripPrefix`: Optional dot-notation prefix stripped from exported keys (e.g. `".scoring"`) so a single schema can export multiple apps with overlapping top-level keys
 
 Generated JavaScript and TypeScript are importable modules; TypeScript output uses a const assertion. YAML and TOML use standards-compliant syntax, and TOML rejects null or undefined values because TOML has no null type. Unsupported runtime values are rejected instead of being converted silently. In `.env` output, arrays and leaf objects use JSON text, nested objects are flattened, nullish values are represented as the string `null`, and colliding flattened variable names are rejected.
 
@@ -306,6 +323,9 @@ genenvs diff local prod
 
 # Print a deterministic, redacted JSON manifest for adapters
 genenvs manifest prod
+
+# Print a JSON manifest including plaintext secrets for protected delivery adapters
+genenvs manifest prod --allow-plaintext-secrets
 
 # Stream ConfigMap and Secret resources to Kubernetes
 genenvs kubernetes prod --project api --allow-plaintext-secrets | kubectl apply -f -
@@ -353,17 +373,18 @@ encryption or secret storage; keep source values in an external secret system or
 encrypted file.
 
 `genenvs diff <left> <right>` compares generated artifacts by relative output
-path without writing them. Changed artifacts are printed as complete `---` and
-`+++` blocks with secret fields replaced by `[REDACTED]`. It exits with status 0
-when the redacted outputs match and 1 when they differ. Changes confined to
-secret values are intentionally hidden.
+path without writing them. Changed artifacts are printed as unified hunk diffs
+(`@@ ... @@` with 3 lines of context) with secret fields replaced by `[REDACTED]`.
+It exits with status 0 when the redacted outputs match and 1 when they differ.
+Changes confined to secret values are intentionally hidden.
 
 `genenvs manifest <env-name>` prints schema-versioned JSON containing the
 environment name and its generated artifacts. Each artifact has a project,
-normalized relative path, format, and redacted content. Artifacts are sorted by
-path, generated comments are omitted, and no files are written, so the output
-can be piped into Docker, Kubernetes, HTTP, or other delivery adapters. The CLI
-manifest never includes plaintext values marked as secrets.
+normalized relative path, format, and content (redacted by default). Artifacts
+are sorted by path, generated comments are omitted, and no files are written, so
+the output can be piped into Docker, Ansible, Kubernetes, HTTP, or other delivery
+adapters. When marked secrets are selected, `--allow-plaintext-secrets` is
+required to include plaintext secret values in the manifest.
 
 `genenvs kubernetes <env-name>` converts selected `.env` artifacts into one
 `ConfigMap` per project and places marked secret variables in a separate
@@ -452,8 +473,9 @@ Using `--rebase` with `--flat` will output all files directly in the target dire
    - Let TypeScript help catch errors
 
 6. **Secrets**
-   - Mark secret schema fields with `configure({ secret: true })`
-   - Review redacted output with `--dry-run`
+   - Mark secret schema fields with `configure({ secret: true })`, or use `secretEnv("VAR_NAME")` for required runtime secrets from `process.env`
+   - Inject decrypted secrets only in memory at execution/generation time (e.g. `sops exec-env secrets.enc.yaml 'genenvs generate prod --allow-plaintext-secrets'`)
+   - Review redacted output with `--dry-run`, `check`, `diff`, and `manifest`
    - Use `--allow-plaintext-secrets` only for an explicitly protected destination
    - Keep encryption keys and source secret values outside the repository
 
