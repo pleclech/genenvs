@@ -127,7 +127,7 @@ beforeAll(async () => {
   if (result.exitCode !== 0) {
     throw new Error(`Unable to build CLI:\n${result.stdout}\n${result.stderr}`);
   }
-}, 30_000);
+});
 
 describe("built CLI", () => {
   test("check validates every environment without exposing or writing values", async () => {

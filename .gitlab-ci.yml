@@ -21,6 +21,7 @@ publish-genenvs:
   script:
     - bun run ci:publish
   rules:
+    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
     - changes:
         - .gitlab-ci.yml
         - package.json
