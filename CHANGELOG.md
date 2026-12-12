@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to `@atoc/genenvs` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
+
+## [2.0.1]
+
+### Added
+- Explicit `"engines": { "bun": ">=1.3.0" }` declaration and included `CHANGELOG.md` in published package files.
+- GitHub Actions OIDC Trusted Publishing workflow (`.github/workflows/publish-genenvs.yml`) for parallel npmjs.com releases alongside GitLab CI.
+
+### Documentation
+- Added a `Why genenvs?` overview and an end-to-end `Secrets with sops + age` workflow guide in `README.md`.
+- Updated `## Installation` for direct `bun add @atoc/genenvs` installs from npmjs.com alongside the GitLab registry option.
+
+## [2.0.0]
+
+### Breaking Changes
+- Upgraded `arktype` dependency from `^2.1.23` to `^3.0.6` (zero transitive dependencies).
+- In ArkType 3, `.configure(...)` and `.describe(...)` must be chained **before** `.default(...)` because `.default(...)` returns a default node without `.configure()`.
+
+### Changed
+- Updated `ArkEnv` module augmentation to `declare module "arktype"`.
+- Updated `getSchemaDescriptions()` to read `schema.json ?? schema.configure?.().json` and added a `WeakSet` cycle guard while preserving shared DAG sub-schema traversal.
+- Suppressed `Changed working directory to:` banner on `genenvs diff --cwd` so piped unified diffs start directly with `---` / `+++` headers.
+- Fixed `genenvs list` to await `printProjects()`, load modules through `loadEnvironmentForCli()` (suppressing secret-bearing import errors), and sort environments/projects deterministically.
+- Documented `genenvs list`, Bun `>= 1.3.0` requirement, and ArkType 3 `.configure()` ordering; removed stale `.env.example` reference from `genenvs init` template.
+- Added consumer `tsc --noEmit` verification and temp directory cleanup in `scripts/verify-artifact.ts`.
+
+## [1.1.0]
+
+### Added
+- `stripPrefix` option in `makeConfig()` so multiple apps with overlapping top-level keys (such as `database`) can share one schema cleanly across `.env`, `.yaml`, `.toml`, and `.js`/`.ts`.
+- `secretEnv()` and `secretEnvVar()` helpers for required runtime secrets from `process.env` that redact safely in `check`/`diff`/`manifest`/`--dry-run` and fail closed on plaintext output when unset.
+- `genenvs manifest --allow-plaintext-secrets` flag for protected delivery pipelines.
+- Unified hunk diff (`@@ ... @@` with 3 context lines) in `genenvs diff`.
+
+### Changed
+- Modularized `src/index.ts` into `types.ts`, `secrets.ts`, `schema.ts`, `render.ts`, `diff.ts`, `init.ts`, `cli.ts`, and `cli`-free `index.ts`; removed `lodash` dependency.
+- Fixed shared DAG reference handling and stripped `$schema` from `makeEnv()` rest overrides.
+
+## [1.0.x]
+
+### Added
+- Initial Bun-native environment configuration generator supporting `.env`, `.js`, `.ts`, `.yaml`/`.yml`, and `.toml` outputs from a single typed ArkType schema.
+- CLI commands: `generate`, `check`, `diff`, `manifest`, `kubernetes`, `exec`, `init`, `list`, and `help`.
+- Destination path traversal, symlink-escape, source-overwrite, duplicate-target, and prototype-pollution guards, plus atomic temp-file staging with rollback and secret redaction policies (`error`, `redact`, `include`).

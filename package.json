@@ -1,6 +1,6 @@
 {
   "name": "@atoc/genenvs",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "license": "Apache-2.0",
   "author": {
     "name": "pleclech"
@@ -18,6 +18,9 @@
     "ci:build": "bun run release:check",
     "ci:publish": "bun run ci:build && bun publish"
   },
+  "engines": {
+    "bun": ">=1.3.0"
+  },
   "dependencies": {
     "arktype": "^3.0.6"
   },
@@ -33,6 +36,7 @@
   "files": [
     "dist/",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "bin": {
@@ -44,7 +48,6 @@
     "directory": "packages/genenvs"
   },
   "publishConfig": {
-    "access": "public",
-    "@atoc:registry": "https://git-lab.atouchofcode.com/api/v4/projects/148/packages/npm/"
+    "access": "public"
   }
 }

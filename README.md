@@ -4,6 +4,7 @@ A type-safe environment configuration generator built specifically for [Bun.js](
 
 ## Table of Contents
 
+- [Why genenvs?](#why-genenvs)
 - [Requirements](#requirements)
 - [Features](#features)
 - [Why Bun?](#why-bun)
@@ -13,6 +14,7 @@ A type-safe environment configuration generator built specifically for [Bun.js](
   - [Schema Definition](#schema-definition)
   - [Environment Configuration](#environment-configuration)
   - [Export Configuration](#export-configuration)
+  - [Secrets with sops + age](#secrets-with-sops--age)
   - [Directory Structure](#directory-structure)
 - [API Reference](#api-reference)
 - [CLI Usage](#cli-usage)
@@ -24,6 +26,14 @@ A type-safe environment configuration generator built specifically for [Bun.js](
   - [Performance Tips](#performance-tips)
 - [License](#license)
 - [Contact](#contact)
+
+## Why genenvs?
+
+Plain `.env` files, `dotenv`, and `direnv` manage flat key/value strings per directory, which breaks down quickly across multi-app stacks and multiple environments (`local`, `stage`, `prod`):
+
+- **Single typed source of truth**: Validate ports, booleans, URLs, enums, and nested objects once with ArkType schemas and inheritance (`makeEnv(Schema, baseEnv, overrides)`).
+- **Multi-format & multi-app**: Emit `.env`, `.yaml`, `.toml`, `.js`/`.ts`, Kubernetes `ConfigMap`/`Secret` YAML, or JSON manifests from the same config — even when different apps need different subsets or share top-level keys (`stripPrefix`).
+- **Safe by default, composable with secret managers**: `genenvs` does not invent another encryption format. Keep encrypted values in `sops` + `age` (or CI/Vault), validate and diff safely with automatic `[REDACTED]` placeholders (`check`, `diff`, `manifest`), and inject plaintext only in memory when generating or executing protected targets (`--allow-plaintext-secrets`).
 
 ## Requirements
 
@@ -57,19 +67,19 @@ This package leverages Bun's unique features for better performance and develope
 
 ## Installation
 
-First, add the registry configuration to your `.npmrc`:
-
-```ini
-@atoc:registry=https://git-lab.atouchofcode.com/api/v4/projects/148/packages/npm/
-```
-
-Then install using bun:
+Install directly from npmjs.com using Bun:
 
 ```bash
 # Using bun (recommended)
 bun add @atoc/genenvs
 
-# Note: This package is designed for Bun.js and may not work with Node.js
+# Note: This package requires Bun >= 1.3.0 and is not supported on Node.js
+```
+
+Alternatively, to install from the GitLab Package Registry, add to `.npmrc`:
+
+```ini
+@atoc:registry=https://git-lab.atouchofcode.com/api/v4/projects/148/packages/npm/
 ```
 
 ## Quick Start
@@ -211,6 +221,38 @@ const scoringConfig = makeConfig(env, {
     stripPrefix: ".scoring",
     keys: [".scoring.database", ".scoring.host"],
 });
+```
+
+### Secrets with `sops` + `age`
+
+Define non-secret defaults alongside `secretEnv("VAR_NAME")` fields so schemas validate without decrypting secrets, then inject decrypted secrets in memory only at deploy/generation time:
+
+```typescript
+// prod.env.ts
+import { makeConfig, makeEnv, secretEnv, type } from "@atoc/genenvs";
+
+const Schema = type({
+    env: "string",
+    dbHost: "string",
+    dbPass: secretEnv("DB_PASS"),
+});
+
+export const config = makeConfig(
+    makeEnv(Schema, { env: "prod", dbHost: "10.0.1.10" }),
+    { file: ".env", dirs: ["./api"], keys: [".env", ".dbHost", ".dbPass"] },
+);
+```
+
+Everyday checks and diffs never require decryption keys:
+
+```bash
+# Validates schemas and shows unified diffs with DB_PASS="[REDACTED]"
+genenvs check
+genenvs diff stage prod
+
+# Injects decrypted secrets in memory only when generating files or JSON manifests
+sops exec-env secrets.prod.enc.yaml 'genenvs generate prod --allow-plaintext-secrets'
+sops exec-env secrets.prod.enc.yaml 'genenvs manifest prod --allow-plaintext-secrets'
 ```
 
 ### Directory Structure
