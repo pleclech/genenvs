@@ -4,6 +4,11 @@ All notable changes to `@atoc/genenvs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.3]
+
+### Documentation
+- Overhauled `README.md` with a concise workflow diagram, verified Quick Start and Secrets examples (including nested `.env` flattening and real generated outputs), CLI Commands/Options and `ExportConfig` reference tables, and plain-English descriptions aligned with the codebase.
+
 ## [2.0.2]
 
 ### Fixed

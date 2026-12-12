@@ -1,573 +1,328 @@
-# genenvs
+# @atoc/genenvs
 
-A type-safe environment configuration generator built specifically for [Bun.js](https://bun.sh), helping you manage and generate environment configurations across different formats (`.env`, `.ts/.js`, `.yaml`, `.toml`).
+[![npm version](https://img.shields.io/npm/v/%40atoc%2Fgenenvs)](https://www.npmjs.com/package/@atoc/genenvs)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://github.com/pleclech/genenvs/blob/main/LICENSE)
+[![Bun >= 1.3.0](https://img.shields.io/badge/Bun-%3E%3D1.3.0-fbf0df.svg)](https://bun.sh)
 
-## Table of Contents
-
-- [Why genenvs?](#why-genenvs)
-- [Requirements](#requirements)
-- [Features](#features)
-- [Why Bun?](#why-bun)
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Configuration Format](#configuration-format)
-  - [Schema Definition](#schema-definition)
-  - [Environment Configuration](#environment-configuration)
-  - [Export Configuration](#export-configuration)
-  - [Secrets with sops + age](#secrets-with-sops--age)
-  - [Directory Structure](#directory-structure)
-- [API Reference](#api-reference)
-- [CLI Usage](#cli-usage)
-  - [CLI Options](#cli-options)
-  - [CLI Directory Handling](#cli-directory-handling)
-- [Best Practices](#best-practices)
-- [Troubleshooting](#troubleshooting)
-  - [Common Issues](#common-issues)
-  - [Performance Tips](#performance-tips)
-- [License](#license)
-- [Contact](#contact)
+Type-safe environment configuration generator for [Bun](https://bun.sh). Define your schemas and environment overrides once in TypeScript with [ArkType](https://arktype.io), then validate, diff, and emit `.env`, `.yaml`, `.toml`, `.js`/`.ts`, Kubernetes YAML, or JSON manifests.
 
 ## Why genenvs?
 
-Plain `.env` files, `dotenv`, and `direnv` manage flat key/value strings per directory, which breaks down quickly across multi-app stacks and multiple environments (`local`, `stage`, `prod`):
+- **Typed single source of truth**: Validate ports, booleans, enums, URLs, and nested objects with ArkType schemas and inheritance (`makeEnv(Schema, baseEnv, overrides)`).
+- **Multi-format & multi-app**: Generate `.env`, `.yaml`, `.toml`, `.js`/`.ts`, Kubernetes `ConfigMap`/`Secret` YAML, or JSON manifests from one schema — even when multiple apps share top-level keys (`stripPrefix`).
+- **Secret-aware & composable**: Does not invent another encryption format. Keep encrypted secrets in `sops` + `age` (or CI/Vault), validate and diff safely with `[REDACTED]` placeholders, and only pass real secret values in memory at deploy time (`--allow-plaintext-secrets`).
 
-- **Single typed source of truth**: Validate ports, booleans, URLs, enums, and nested objects once with ArkType schemas and inheritance (`makeEnv(Schema, baseEnv, overrides)`).
-- **Multi-format & multi-app**: Emit `.env`, `.yaml`, `.toml`, `.js`/`.ts`, Kubernetes `ConfigMap`/`Secret` YAML, or JSON manifests from the same config — even when different apps need different subsets or share top-level keys (`stripPrefix`).
-- **Safe by default, composable with secret managers**: `genenvs` does not invent another encryption format. Keep encrypted values in `sops` + `age` (or CI/Vault), validate and diff safely with automatic `[REDACTED]` placeholders (`check`, `diff`, `manifest`), and inject plaintext only in memory when generating or executing protected targets (`--allow-plaintext-secrets`).
+```text
+base.env.ts + prod.env.ts  (ArkType schema + environment overrides)
+       │
+       ├── genenvs check / diff               ──▶ safe without decryption, secrets [REDACTED]
+       │
+       └── + secrets in memory (sops / CI)    ──▶ .env · .yaml · .toml · .js/.ts · K8s · JSON
+```
 
-## Requirements
-
-- [Bun.js](https://bun.sh) >= 1.3.0 (This package uses Bun-specific features)
-
-## Features
-
-- 🚀 **Bun Optimized**: Built specifically for Bun.js with native performance
-- 🔒 **Type Safety**: Full TypeScript support with runtime validation using `arktype`
-- 🔄 **Multiple Formats**: Generate configurations in `.env`, `.ts/.js`, `.yaml`, and `.toml` formats
-- 🌳 **Hierarchical**: Support for nested configurations with dot notation
-- 🔗 **Environment Variables**: Smart handling of environment variables with type conversion
-- 🎯 **Selective Export**: Export only the configuration parts you need
-- 🏗️ **Extensible**: Easy to extend and override configurations for different environments
-- 📝 **Documentation Support**: Add descriptions to your configuration that get preserved in generated files
-- 🕵️ **Secret-Aware Output**: Reject, redact, or explicitly include fields marked as secret
-
-These utilities help ensure type safety when:
-- Creating partial configurations
-- Accessing nested configuration values
-- Defining export paths for specific configuration sections
-
-## Why Bun?
-
-This package leverages Bun's unique features for better performance and developer experience:
-
-- Uses Bun's native file operations for faster I/O
-- Takes advantage of Bun's built-in TypeScript support
-- Utilizes Bun's environment variable handling
-- Benefits from Bun's fast startup times for CLI operations
+**Contents:** [Installation](#installation) · [Quick Start](#quick-start) · [Secrets](#secrets-secretenv--sops--age) · [Multi-App & Formats](#multi-app-exports--formats) · [CLI Reference](#cli-reference) · [Programmatic API](#programmatic-api) · [Development](#development)
 
 ## Installation
 
-Install directly from npmjs.com using Bun:
+Requires **Bun >= 1.3.0** (uses Bun-native TypeScript loading, Glob, file I/O, and process APIs; Node.js is not supported).
 
 ```bash
-# Using bun (recommended)
 bun add @atoc/genenvs
-
-# Note: This package requires Bun >= 1.3.0 and is not supported on Node.js
 ```
 
-Alternatively, to install from the GitLab Package Registry, add to `.npmrc`:
+<details>
+<summary>Alternative: install from the GitLab Package Registry</summary>
+
+Add to `.npmrc`:
 
 ```ini
 @atoc:registry=https://git-lab.atouchofcode.com/api/v4/projects/167/packages/npm/
 ```
 
+</details>
+
 ## Quick Start
 
-1. Define your base environment configuration:
+Fastest way to scaffold a working 3-file setup (`env-examples/base.env.ts`, `local.env.ts`, `prod.env.ts`):
 
-```typescript
-// base.env.ts
+```bash
+bunx genenvs init
+```
+
+Or define one by hand:
+
+> **Conventions:** Name environment modules `<env>.env.ts` in your working directory (or pass `--cwd <dir>`). Each environment module must `export const config`; `base.env.ts` is reserved for shared schemas/defaults and skipped by `genenvs list`.
+
+1. Define your base schema and export target (`base.env.ts`):
+
+```ts
 import { envVar, makeConfig, makeEnv, type } from "@atoc/genenvs";
 
-// Define your database schema
 const DatabaseSchema = type({
-    host: type("string").default(envVar("DB_HOST", "localhost")),
-    port: type("number.integer").default(envVar("DB_PORT", 5432)),
-    user: type("string").default(envVar("DB_USER", "postgres")),
+  host: type("string").describe("Database host").default(envVar("DB_HOST", "localhost")),
+  port: type("number.integer").default(envVar("DB_PORT", 5432)),
+  name: type("string").default("app"),
 });
 
-// Define your complete environment schema
-const EnvSchema = type({
-    env: "string",
-    database: DatabaseSchema,
+export const EnvSchema = type({
+  env: "string",
+  database: DatabaseSchema,
 });
 
-// Create base environment
 export const baseEnv = makeEnv(EnvSchema, {
-    env: "base",
-    database: {},  // Use all defaults
+  env: "base",
+  database: {},
 });
 
-// Define how to export the configuration
 export const config = makeConfig(baseEnv, {
-    file: "config.yaml",
-    dirs: ["./config"],
-    keys: [".database"],  // Only export database config
+  file: "config.yaml",
+  dirs: ["./config"],
+  keys: [".database"], // type-checked dot-paths from the schema root
 });
 ```
 
-2. Create environment-specific configurations:
+> **ArkType 3 note:** Always call `.describe(...)` and `.configure(...)` **before** `.default(...)`. Calling `.configure(...)` after `.default(...)` throws a runtime error in ArkType 3.
 
-```typescript
-// local.env.ts
+2. Override only what changes per environment (`local.env.ts`):
+
+```ts
 import { makeEnv } from "@atoc/genenvs";
-import { baseEnv, EnvSchema, config as baseConfig } from "./base.env";
+import { baseEnv, config as baseConfig, EnvSchema } from "./base.env";
 
-// Override only what's different
 export const localEnv = makeEnv(EnvSchema, baseEnv, {
-    env: "local",
-    database: {
-        port: 5433,  // Use a different port
-    },
+  env: "local",
+  database: { port: 5433 },
 });
 
-// Update config with local environment
+// Rebinds the shared export list to localEnv (genenvs snapshots each module's config on load)
 baseConfig.setEnv(localEnv);
 export const config = baseConfig;
 ```
 
-3. Generate configurations:
+3. Generate files:
 
 ```bash
-# Generate local environment config
-genenvs generate local
-
-# Preview what would be generated
-genenvs generate local --dry-run
-
-# Generate in a specific directory
-genenvs generate local --cwd ./my-project
+bunx genenvs generate local
 ```
 
-## Configuration Format
+Produces `config/config.yaml`:
 
-### Schema Definition
+```yaml
+# file generated on: 2026-12-12T08:00:00.000Z - do not edit all modification will be lost !
 
-Use `type` from `arktype` to define your configuration schema:
-
-```typescript
-import { envVar, secretEnv, type } from "@atoc/genenvs";
-
-const AppSchema = type({
-    // Simple types with defaults
-    port: type("number.integer").default(3000),
-    
-    // Environment variable integration
-    host: type("string").default(envVar("APP_HOST", "localhost")),
-    
-    // Enums
-    mode: "('development'|'production')='development'",
-    
-    // Arrays
-    cors: type("string[]").default(() => ["*"]),
-
-    // Secret metadata controls rendering; it does not encrypt or store values.
-    // Chain .configure() / .describe() before .default() (ArkType 3 .default() drops .configure()).
-    apiToken: type("string").configure({ secret: true }),
-
-    // Or bind a required secret directly from process.env (redacted in check/diff/manifest, fails closed on plaintext output when unset)
-    dbPass: secretEnv("DB_PASS"),
-});
+database:
+  # Database host
+  host: "localhost"
+  port: 5433
+  name: "app"
 ```
 
-### Environment Configuration
+## Secrets (`secretEnv` + `sops` / `age`)
 
-Create environment configurations using `makeEnv`:
+> **Important:** `genenvs` does **not** encrypt or store secrets. Marking a field as secret only tells `genenvs` to hide it as `[REDACTED]` in `--dry-run`, `check`, `diff`, and `manifest`, and to refuse plaintext output unless you pass `--allow-plaintext-secrets`. Keep real secrets encrypted in an external tool like `sops` + `age` or your CI secret store.
 
-```typescript
-const devEnv = makeEnv(EnvSchema, baseEnv, {
-    // Override only what's different from base
-    database: {
-        host: "dev-db.example.com",
-    },
-});
-```
+Use `secretEnv("VAR_NAME")` for a required secret string backed by `process.env[name]`, or `secretEnvVar("VAR_NAME")` inside `.default(...)` when you also want custom `.configure({ secret: true, description: "..." })` metadata:
 
-### Export Configuration
-
-Control what and where to export using `makeConfig`:
-
-```typescript
-const config = makeConfig(env, {
-    // Output file name
-    file: "config.yaml",
-    
-    // Directories to generate in (relative to the env file location)
-    dirs: ["./config", "./app/config"],
-    
-    // What to export (using dot notation)
-    keys: [".database", ".app.settings"],
-    
-    // Optional header for the generated file
-    header: "Generated configuration - DO NOT EDIT",
-});
-
-// Two projects with overlapping top-level keys (e.g. `database`) can share one schema via `stripPrefix`
-const scoringConfig = makeConfig(env, {
-    project: "scoring",
-    file: "db.yaml",
-    dirs: ["./config/scoring"],
-    stripPrefix: ".scoring",
-    keys: [".scoring.database", ".scoring.host"],
-});
-```
-
-### Secrets with `sops` + `age`
-
-Define non-secret defaults alongside `secretEnv("VAR_NAME")` fields so schemas validate without decrypting secrets, then inject decrypted secrets in memory only at deploy/generation time:
-
-```typescript
+```ts
 // prod.env.ts
-import { makeConfig, makeEnv, secretEnv, type } from "@atoc/genenvs";
+import { makeConfig, makeEnv, secretEnv, secretEnvVar, type } from "@atoc/genenvs";
 
 const Schema = type({
-    env: "string",
-    dbHost: "string",
-    dbPass: secretEnv("DB_PASS"),
+  env: "string",
+  db: {
+    host: "string",
+    pass: secretEnv("DB_PASS"),
+  },
+  api: {
+    key: type("string")
+      .configure({ secret: true, description: "Upstream API key" })
+      .default(secretEnvVar("API_KEY")),
+  },
 });
 
 export const config = makeConfig(
-    makeEnv(Schema, { env: "prod", dbHost: "10.0.1.10" }),
-    { file: ".env", dirs: ["./api"], keys: [".env", ".dbHost", ".dbPass"] },
+  makeEnv(Schema, { env: "prod", db: { host: "10.0.1.10" }, api: {} }),
+  { file: ".env", dirs: ["./api"], keys: [".env", ".db", ".api"] },
 );
 ```
 
-Everyday checks and diffs never require decryption keys:
+Validate schemas and inspect diffs **without decrypting secrets**:
 
 ```bash
-# Validates schemas and shows unified diffs with DB_PASS="[REDACTED]"
-genenvs check
-genenvs diff stage prod
-
-# Injects decrypted secrets in memory only when generating files or JSON manifests
-sops exec-env secrets.prod.enc.yaml 'genenvs generate prod --allow-plaintext-secrets'
-sops exec-env secrets.prod.enc.yaml 'genenvs manifest prod --allow-plaintext-secrets'
+# Safe without decryption keys: exits 0 on valid schemas, redacts secrets
+bunx genenvs check
+bunx genenvs diff stage prod
 ```
 
-### Directory Structure
+Example `genenvs diff stage prod` output:
 
-By default, the CLI preserves your configuration's directory structure. All paths in `dirs` are relative to where your `.env.ts` files are located:
-
-```
-./
-├── dev.env.ts           # Source configuration (defines dirs: ["./config"])
-└── config/             # Generated files with structure preserved
-    ├── api/
-    │   ├── .env
-    │   └── config.yaml
-    └── web/
-        ├── settings.env
-        └── app.config.js
+```diff
+--- stage:api/.env
++++ prod:api/.env
+@@ -1,4 +1,4 @@
+-ENV="stage"
+-DB_HOST="10.0.0.10"
++ENV="prod"
++DB_HOST="10.0.1.10"
+ DB_PASS="[REDACTED]"
+ API_KEY="[REDACTED]"
 ```
 
-Using `--rebase` will output files to a different directory while preserving structure:
+At deploy time, inject decrypted secrets in memory — prefer **diskless** delivery (`exec` / `kubernetes`) over writing plaintext files to disk:
 
-```
-./
-├── dev.env.ts          # Source configuration (defines dirs: ["./config"])
-└── output/            # Rebased output directory
-    └── .envs/
-        ├── api/
-        │   ├── .env
-        │   └── config.yaml
-        └── web/
-            ├── settings.env
-            └── app.config.js
+```bash
+# Zero-disk-write: inject into a child process or stream directly to kubectl
+sops exec-env secrets.prod.enc.yaml 'bunx genenvs exec prod --project api --allow-plaintext-secrets -- bun run start'
+sops exec-env secrets.prod.enc.yaml 'bunx genenvs kubernetes prod --project api --allow-plaintext-secrets | kubectl apply -f -'
+
+# Or emit a JSON manifest / write files (add generated secret files to .gitignore!)
+sops exec-env secrets.prod.enc.yaml 'bunx genenvs manifest prod --allow-plaintext-secrets'
+sops exec-env secrets.prod.enc.yaml 'bunx genenvs generate prod --allow-plaintext-secrets'
 ```
 
-Using `--rebase` with `--flat` will output all files directly in the target directory:
+Both `--allow-plaintext-secrets` checks and `secretEnv()` variables stop with an error instead of leaking or writing empty values:
 
-```
-./
-├── dev.env.ts          # Source configuration (directory structure ignored)
-└── output/            # Rebased output directory
-    ├── .env           # All files in root
-    ├── config.yaml
-    ├── settings.env
-    └── app.config.js
+```text
+Error: prod: secret field <db.pass> requires an explicit rendering policy
+Error: prod: required secret environment variable <DB_PASS> for field <db.pass> is not set
 ```
 
-> **Note**: `file` and `dirs` must be relative paths contained by the effective output root. Absolute paths, symbolic-link escapes, traversal outside that root, source-module overwrites, and duplicate destinations are rejected. `--rebase` writes preserved directory structures below `<path>/.envs`; `--flat` writes directly below `<path>` and therefore requires unique output basenames.
+## Multi-App Exports & Formats
 
-## API Reference
+### Sharing one schema across apps (`stripPrefix`)
 
-### Core Functions
+When two apps use overlapping top-level keys (such as `database`), group them under a prefix in your shared schema, then use `stripPrefix` to remove that prefix in each generated file — e.g. `.scoring.database` becomes `database` in `scoring/db.yaml`:
 
-- `makeEnv(schema, baseEnv?, overrides?)`: Creates an environment configuration object with type-safe validation
-- `makeConfig(env, options)`: Defines how and where to export configuration files
-- `renderEnv(config, options)`: Validates and renders ordered `{ path, content, project, format, variables? }` artifacts without writing files
-- `type(definition)`: Defines schema types using arktype syntax (imported from `arktype`)
-- `envVar(name, default?)`: References environment variables with optional defaults
-- `secretEnvVar(name)`: References a required secret environment variable (redacted in previews/diff/check/manifest, fails closed on plaintext render when unset)
-- `secretEnv(name)`: Shorthand ArkType schema field `type("string").configure({ secret: true }).default(secretEnvVar(name))`
+```ts
+export const config = makeConfig(
+  env,
+  {
+    project: "scoring",
+    file: "db.yaml",
+    dirs: ["./scoring"],
+    stripPrefix: ".scoring",
+    keys: [".scoring.database", ".scoring.host"],
+  },
+  {
+    project: "workflow",
+    file: "db.yaml",
+    dirs: ["./workflow"],
+    stripPrefix: ".workflow",
+    keys: [".workflow.database"],
+  },
+);
+```
 
-Use `renderEnv` when another adapter will deliver the configuration, such as an
-HTTP response, container integration, or deployment manifest:
+### Supported Formats
 
-```typescript
+| Format | Target | Notes |
+| --- | --- | --- |
+| ENV | `.env` file | Flattens nested keys with `_`, uppercases names (plus optional `prefix`), JSON-encodes arrays/leaf objects, writes `null`/`undefined` as `null`, rejects colliding names |
+| YAML | `.yaml` / `.yml` file | Standards-compliant YAML |
+| TOML | `.toml` file | Standards-compliant TOML (rejects `null` and `undefined`, which TOML does not support) |
+| JS / TS | `.js` / `.ts` file | ES module default exports (`.ts` adds `as const`) |
+| Kubernetes YAML | `genenvs kubernetes` | Multi-document `ConfigMap` + `Secret` stream on stdout |
+| JSON manifest | `genenvs manifest` | Sorted `schemaVersion: 1` JSON artifact list on stdout |
+
+Schema `.describe(...)` annotations are emitted as comments across all file formats (omit with `--no-env-comments`).
+
+### Path & Write Safety
+
+- Outputs must stay inside the target directory (`--cwd`, or `--rebase <dir>` / `--rebase <dir> --flat`): no absolute paths, `..` traversal, symlinks along the destination path, duplicate destinations, prototype-control segments (`__proto__`, `constructor`, `prototype`), or overwriting `.env.ts` source files.
+- Real writes check every destination before modifying anything, write via temporary files preserving existing file modes, and roll back committed files if any write fails.
+
+## CLI Reference
+
+### Validate & Inspect
+
+| Command | Description | Secrets & errors |
+| --- | --- | --- |
+| `genenvs check` | Validate all `*.env.ts` schemas, paths, and serializers | Never prints values; hides raw import error messages to avoid secret leaks (run `bun <env>.env.ts` locally for the full stack trace) |
+| `genenvs diff <left> <right>` | Print unified hunk diffs (`@@ ... @@`) across two envs | Redacts secrets as `[REDACTED]`; exits `0` when identical, `1` when different |
+| `genenvs list` | List projects, files, and keys across `*.env.ts` (skips `base.env.ts`) | Hides raw import error messages; exits `1` on failure |
+| `genenvs init` | Scaffold `env-examples/` (`base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`) | Fails without overwriting if any target file exists |
+
+### Generate & Deliver
+
+| Command | Description | Secrets behavior |
+| --- | --- | --- |
+| `genenvs generate <env>` | Write configured files (`--dry-run` previews without writing) | Rejects marked secrets unless `--allow-plaintext-secrets` (`--dry-run` redacts) |
+| `genenvs manifest <env>` | Print deterministic JSON (`schemaVersion: 1`) on stdout | Redacts by default; requires `--allow-plaintext-secrets` for plaintext |
+| `genenvs kubernetes <env>` | Stream deterministic K8s `ConfigMap` + `Secret` YAML on stdout | Requires `--allow-plaintext-secrets` when secret fields are selected |
+| `genenvs exec <env> -- <cmd...>` | Spawn `<command...>` with `.env` vars injected directly (no shell/files) | Requires `--allow-plaintext-secrets` when secret fields are selected; returns child exit code |
+
+Run `genenvs help` for inline usage. All other commands exit `0` on success and `1` on validation, secret-policy, path, or runtime error (`diff` also exits `1` when outputs differ).
+
+### Options
+
+| Option | Commands | Description |
+| --- | --- | --- |
+| `--cwd <path>` | All | Working directory containing `*.env.ts` modules (default: `.`) |
+| `--project <names>` | `generate`, `check`, `diff`, `manifest`, `kubernetes`, `exec` | Comma-separated project filter matching `config.project` (`"default"` if omitted) |
+| `--allow-plaintext-secrets` | `generate`, `manifest`, `kubernetes`, `exec` | Permit `secret: true` fields in generated or delivered output |
+| `--dry-run` | `generate`, `init` | Preview outputs without writing files |
+| `--rebase <path>` | `generate` | Write outputs under `<path>/.envs` instead of `--cwd` |
+| `--flat` | `generate` | Write all files directly under `<path>` with no subdirectories (requires `--rebase`) |
+| `--no-env-comments` | `generate` | Omit generated file headers across all formats (and field comments in `.env` outputs) |
+
+## Programmatic API
+
+### Schemas & Env Vars
+
+- `type`, `ArkErrors` — Re-exported from `arktype`.
+- `envVar(name, defaultValue)` — Returns a lazy getter reading `process.env[name]` coerced to `typeof defaultValue` (`string | number | boolean`).
+- `getEnvVar(name, defaultValue)` — Reads and coerces `process.env[name]` immediately.
+- `secretEnv(name)` — Shorthand for `type("string").configure({ secret: true }).default(secretEnvVar(name))`.
+- `secretEnvVar(name)` — Returns a lazy getter for a required secret env var (redacted when unset; throws on `secrets: "include"` if missing or empty).
+
+### Build, Render & Write
+
+- `makeEnv(schema, base, ...overrides)` — Deep-merges partial overrides and validates the result against an ArkType schema (`$schema` attached).
+- `makeConfig(env, ...exports)` — Binds export targets (deduplicating `file` + `files`) and returns `{ env, paths, setEnv }`.
+- `renderEnv(config, options)` — Renders all configured files in memory without touching disk and returns `readonly RenderedEnvFile[]` (`{ path, content, project, format, variables? }`). `secrets` defaults to `"error"` (pass `"redact"` or `"include"`).
+- `generateEnv(dryRun, envName, config, fileIndent, modulePath, outputRoot, writer?, noEnvComments?, projects?, flat?, allowPlaintextSecrets?): Promise<void>` — Writes generated files for a `config` object with path validation, temp-file staging, and rollback on failure.
+- `generateEnvByName(dryRun, envName, outputRoot, noEnvComments, projects?, flat?, allowPlaintextSecrets?): Promise<void>` — Loads `./<envName>.env.ts` from `process.cwd()` and calls `generateEnv(...)`.
+
+### `renderEnv` Example
+
+```ts
+import { renderEnv } from "@atoc/genenvs";
+import { config } from "./prod.env";
+
 const artifacts = renderEnv(config, {
-    generatedAt: new Date(),
-    outputRoot: "/virtual/output",
-    noEnvComments: true,
-    secrets: "redact",
+  generatedAt: new Date("2026-01-01T00:00:00.000Z"),
+  outputRoot: "/virtual/output",
+  noEnvComments: true,
+  secrets: "redact",
 });
 
 for (const artifact of artifacts) {
-    console.log(artifact.project, artifact.format, artifact.path, artifact.content);
-    if (artifact.format === "env") console.log(artifact.variables);
+  console.log(artifact.project, artifact.format, artifact.path);
+  if (artifact.format === "env") console.log(artifact.variables);
 }
 ```
 
-Rendering performs no filesystem writes. `generatedAt` is explicit so callers
-can pass a fixed date when deterministic output is required. Secret rendering
-defaults to `"error"`; callers must explicitly select `"redact"` or `"include"`.
-The redaction marker is `[REDACTED]`.
+### `ExportConfig` Options
 
-### Export Options
-
-- `file`: Output filename (e.g., "config.yaml")
-- `dirs`: Array of directories to generate files in
-- `keys`: Array of dot-notation keys to export (e.g., [".database"])
-- `header`: Optional header comment for generated files
-- `files`: Optional additional filenames using the same export settings
-- `project`: Optional project name used by CLI filtering
-- `prefix`: Optional prefix for flattened `.env` variable names
-- `stripPrefix`: Optional dot-notation prefix stripped from exported keys (e.g. `".scoring"`) so a single schema can export multiple apps with overlapping top-level keys
-
-Generated JavaScript and TypeScript are importable modules; TypeScript output uses a const assertion. YAML and TOML use standards-compliant syntax, and TOML rejects null or undefined values because TOML has no null type. Unsupported runtime values are rejected instead of being converted silently. In `.env` output, arrays and leaf objects use JSON text, nested objects are flattened, nullish values are represented as the string `null`, and colliding flattened variable names are rejected.
-
-## CLI Usage
-
-The CLI is implemented as a Bun script, ensuring fast execution:
-
-```bash
-# Show help
-genenvs help
-
-# List available projects
-genenvs list
-
-# Generate configuration
-genenvs generate <env-name>
-
-# Validate every environment without writing files
-genenvs check
-
-# Compare two environments with secrets redacted
-genenvs diff local prod
-
-# Print a deterministic, redacted JSON manifest for adapters
-genenvs manifest prod
-
-# Print a JSON manifest including plaintext secrets for protected delivery adapters
-genenvs manifest prod --allow-plaintext-secrets
-
-# Stream ConfigMap and Secret resources to Kubernetes
-genenvs kubernetes prod --project api --allow-plaintext-secrets | kubectl apply -f -
-
-# Run an application with generated variables and no env file
-genenvs exec prod --project api --allow-plaintext-secrets -- bun run start
-
-# Options
-genenvs generate dev --dry-run             # Preview changes
-genenvs generate prod --cwd ./             # Change working directory
-genenvs generate dev --rebase ./output     # Generate below ./output/.envs
-genenvs generate dev --rebase ./out --flat # Generate directly below ./out
-genenvs generate dev --project api,web     # Generate only specific projects
-genenvs generate dev --no-env-comments     # Generate without .env comments
-genenvs generate prod --allow-plaintext-secrets # Explicitly write marked secrets
-genenvs check --project api,web             # Validate selected projects in every environment
-genenvs diff local prod --project api       # Compare one project
-genenvs manifest prod --project api         # Export one project as redacted JSON
-genenvs kubernetes prod --project api --allow-plaintext-secrets # Print Kubernetes YAML
-genenvs exec prod --project api --allow-plaintext-secrets -- bun run start
-```
-
-### CLI Options
-
-- `--dry-run`: Show what would be generated without writing files
-- `--allow-plaintext-secrets`: Permit fields marked `secret: true` in generated or delivered output
-- `--cwd <path>`: Change the working directory (default: current directory)
-- `--rebase <path>`: Output directory for generated files (default: same as input)
-- `--flat`: Generate all files in the root of the output directory (requires --rebase)
-- `--project <name>`: Project name(s) to filter environment files (comma-separated for multiple)
-- `--no-env-comments`: Generate .env files without comments or headers
-
-`genenvs init --dry-run` reports the examples directory without creating it. Initialization fails without replacing anything when any destination file already exists.
-
-`genenvs check` discovers every `*.env.ts` file in the working directory and
-validates its schema, project selection, serializers, output paths, and existing
-destination types. It prints environment names but never rendered values or
-writes generated files. Errors thrown while importing an environment are
-suppressed because module error messages may contain secrets.
-
-Fields marked with `type(...).configure({ secret: true })` are redacted during
-`--dry-run` and rejected during normal generation. Writing them requires
-`--allow-plaintext-secrets`. This metadata is a disclosure policy, not
-encryption or secret storage; keep source values in an external secret system or
-encrypted file.
-
-`genenvs diff <left> <right>` compares generated artifacts by relative output
-path without writing them. Changed artifacts are printed as unified hunk diffs
-(`@@ ... @@` with 3 lines of context) with secret fields replaced by `[REDACTED]`.
-It exits with status 0 when the redacted outputs match and 1 when they differ.
-Changes confined to secret values are intentionally hidden.
-
-`genenvs manifest <env-name>` prints schema-versioned JSON containing the
-environment name and its generated artifacts. Each artifact has a project,
-normalized relative path, format, and content (redacted by default). Artifacts
-are sorted by path, generated comments are omitted, and no files are written, so
-the output can be piped into Docker, Ansible, Kubernetes, HTTP, or other delivery
-adapters. When marked secrets are selected, `--allow-plaintext-secrets` is
-required to include plaintext secret values in the manifest.
-
-`genenvs kubernetes <env-name>` converts selected `.env` artifacts into one
-`ConfigMap` per project and places marked secret variables in a separate
-`Secret`. It writes a deterministic multi-document YAML stream to stdout and
-does not write files. Kubernetes Secrets are not encrypted: when marked secrets
-are selected, `--allow-plaintext-secrets` is required before their values can be
-printed. Pipe the result directly to a protected deployment command rather than
-storing it in source control.
-
-`genenvs exec <env-name> [options] -- <command...>` starts a child process with
-variables from the selected `.env` artifacts added to its environment. It does
-not invoke a shell or write files, and it returns the child's exit status.
-Marked secrets require `--allow-plaintext-secrets`. Conflicting variable names
-across selected projects are rejected.
-
-### CLI Directory Handling
-
-By default, the CLI preserves your configuration's directory structure:
-
-```
-./
-├── dev.env.ts           # Source configuration
-└── config/             # Generated files with structure preserved
-    ├── api/
-    │   ├── .env
-    │   └── config.yaml
-    └── web/
-        ├── settings.env
-        └── app.config.js
-```
-
-Using `--rebase` will output files to a different directory while preserving structure:
-
-```
-./
-├── dev.env.ts          # Source configuration
-└── output/            # Rebased output directory
-    └── .envs/
-        ├── api/
-        │   ├── .env
-        │   └── config.yaml
-        └── web/
-            ├── settings.env
-            └── app.config.js
-```
-
-Using `--rebase` with `--flat` will output all files directly in the target directory:
-
-```
-./
-├── dev.env.ts          # Source configuration
-└── output/            # Rebased output directory
-    ├── .env           # All files in root
-    ├── config.yaml
-    ├── settings.env
-    └── app.config.js
-```
-
-## Best Practices
-
-1. **Bun Environment**
-   - Use `bun` command to run the CLI
-   - Take advantage of Bun's fast TypeScript compilation
-   - Use Bun's environment variable features
-
-2. **Base Configuration**
-   - Keep common settings in base environment
-   - Use environment variables for configurable values
-   - Document default values
-
-3. **Environment Overrides**
-   - Only override what's different
-   - Keep overrides minimal and focused
-   - Use descriptive environment names
-
-4. **File Organization**
-   - Group related settings in schemas
-   - Use meaningful file names
-   - Keep one environment per file
-   - Use `--rebase` to keep generated files separate from source
-   - Use `--flat` with `--rebase` when you need all files in a single directory
-
-5. **Type Safety**
-   - Define strict types for all values
-   - Use runtime validation
-   - Let TypeScript help catch errors
-
-6. **Secrets**
-   - Mark secret schema fields with `configure({ secret: true })`, or use `secretEnv("VAR_NAME")` for required runtime secrets from `process.env`
-   - Inject decrypted secrets only in memory at execution/generation time (e.g. `sops exec-env secrets.enc.yaml 'genenvs generate prod --allow-plaintext-secrets'`)
-   - Review redacted output with `--dry-run`, `check`, `diff`, and `manifest`
-   - Use `--allow-plaintext-secrets` only for an explicitly protected destination
-   - Keep encryption keys and source secret values outside the repository
-
-## Troubleshooting
-
-### Common Issues
-
-1. **Command Not Found**
-   ```bash
-   # Run the installed package binary
-   bunx @atoc/genenvs help
-   ```
-
-2. **File Access Issues**
-   - Ensure Bun has proper permissions
-   - Check file paths are relative to the working directory
-   - Use `--cwd` if running from a different directory
-
-3. **Type Errors**
-   - Verify export keys match paths in the declared schema
-   - Ensure export filenames use one of the supported extensions
-   - Run your project's normal TypeScript checker for configuration modules
-
-### Performance Tips
-
-- Use Bun's native TypeScript compilation
-- Keep configuration files close to the project root
-- Leverage Bun's caching mechanisms
-
-## License 
-
-See [LICENSE](./LICENSE) file for the complete terms.
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `file` | `string` | Yes | Primary relative output filename (determines serializer by extension) |
+| `dirs` | `string[]` | Yes | Relative output directories |
+| `keys` | `DotPaths<T>[]` | Yes | Type-checked dot-notation paths to export (e.g., `[".database"]`) |
+| `files?` | `string[]` | No | Additional filenames sharing the same export settings |
+| `project?` | `string` | No | Project identifier for `--project` filtering (defaults to `"default"`) |
+| `prefix?` | `string` | No | Prefix prepended to flattened `.env` variable names |
+| `stripPrefix?` | `DotPaths<T>` | No | Leading dot-path stripped from keys so one schema serves multiple apps |
+| `header?` | `string` | No | Comment header prepended to generated files |
 
 ## Development
 
 ```bash
-bun install --frozen-lockfile
-bun run test
-bun run typecheck
-bun run lint
-bun run format
-bun run build
-bun run artifact:check
-# Complete clean-install release gate:
 bun run release:check
 ```
 
-## Contact
-twitter: @pleclech
+Runs frozen lockfile install, `tsc --noEmit`, Biome lint/format, `bun test`, bundle + `.d.ts` build, and packed-tarball smoke + consumer typecheck verification.
+
+## License
+
+[Apache-2.0](https://github.com/pleclech/genenvs/blob/main/LICENSE) · [Changelog](https://github.com/pleclech/genenvs/blob/main/CHANGELOG.md) · [GitHub](https://github.com/pleclech/genenvs) · [GitLab](https://git-lab.atouchofcode.com/pub/libs/genenvs)
