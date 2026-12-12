@@ -4,6 +4,13 @@ All notable changes to `@atoc/genenvs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.2]
+
+### Fixed
+- Normalized `bin.genenvs` in `package.json` to `"dist/index.js"` to avoid `npm publish` normalization warnings.
+- Removed the unsupported timeout argument on `beforeAll()` in `src/cli.test.ts` for Bun 1.3.0 compatibility.
+- Added `CI_JOB_TOKEN` fallback authentication in `.gitlab-ci.yml` for GitLab Package Registry publishing.
+
 ## [2.0.1]
 
 ### Added

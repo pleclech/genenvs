@@ -107,7 +107,7 @@ try {
     "Packed package has the wrong types entry",
   );
   assert(
-    manifest.bin?.genenvs === "./dist/index.js",
+    manifest.bin?.genenvs === "dist/index.js",
     "Packed package has the wrong CLI entry",
   );
 
