@@ -4,12 +4,7 @@ import { Glob } from "bun";
 import { printDiffContent, printUnifiedHunkDiff } from "./diff";
 import { runInit } from "./init";
 import { generateEnv, renderEnv, validateDestinationPath } from "./render";
-import type {
-  ExportEnv,
-  ExportEnvSchema,
-  Prettify,
-  RenderedEnvVariable,
-} from "./types";
+import type { ExportEnv, ExportEnvSchema, RenderedEnvVariable } from "./types";
 import { serializeYamlObject } from "./yaml";
 
 const loadedEnvironmentConfigs = new Map<string, ExportEnv<ExportEnvSchema>>();
@@ -473,30 +468,22 @@ async function checkEnvironments(
 }
 
 async function printProjects(baseDir: string) {
-  // list all files in the baseDir with pattern *.env.ts
   const glob = new Glob("*.env.ts");
+  const environmentNames: string[] = [];
+  for await (const file of glob.scan(baseDir)) {
+    const envName = file.replace(/\.env\.ts$/, "");
+    if (envName === "base") continue;
+    environmentNames.push(envName);
+  }
+  environmentNames.sort((a, b) => a.localeCompare(b));
+
   const projects = Object.create(null) as Record<
     string,
     Record<string, { keys: Set<string>; files: Set<string> }>
   >;
-  for await (const file of glob.scan(baseDir)) {
-    const envName = file.replace(".env.ts", "");
-    if (envName === "base") continue;
-    const modPath = path.join(baseDir, file);
+  for (const envName of environmentNames) {
+    const { config: envConfig } = await loadEnvironmentForCli(envName, baseDir);
 
-    // avoid warning from ark duplicate registry
-    const warn = console.warn;
-    console.warn = () => {};
-    const mod = await import(modPath);
-    console.warn = warn;
-
-    // biome-ignore lint/suspicious/noExplicitAny: for dynamic import
-    const envConfig: Prettify<ExportEnv<any>> = mod.config;
-    if (!envConfig) {
-      throw new Error(`No config found for ${envName}`);
-    }
-
-    // @ts-expect-error
     for (const config of envConfig.paths) {
       const projectName = config.project ?? "default";
       const currentProject =
@@ -523,7 +510,9 @@ async function printProjects(baseDir: string) {
 
   console.log("\nAvailable projects:");
   console.log("------------------");
-  for (const [project, projectInfo] of Object.entries(projects)) {
+  for (const [project, projectInfo] of Object.entries(projects).sort(
+    ([left], [right]) => left.localeCompare(right),
+  )) {
     console.log(`\n${project}:`);
     for (const [envName, envInfo] of Object.entries(projectInfo)) {
       console.log(`  ${envName}:`);
@@ -792,6 +781,7 @@ export async function runCli() {
       process.chdir(targetDir);
       command.options.cwd = targetDir;
       if (
+        command.name !== "diff" &&
         command.name !== "manifest" &&
         command.name !== "kubernetes" &&
         command.name !== "exec"
@@ -882,7 +872,7 @@ export async function runCli() {
         );
         break;
       case "list":
-        printProjects(process.cwd());
+        await printProjects(process.cwd());
         break;
       case "init":
         await runInit(command.options.cwd, command.options.dryRun);

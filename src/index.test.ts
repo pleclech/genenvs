@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { envVar, getEnvVar, makeConfig, makeEnv, type } from "./index";
+import {
+  envVar,
+  getEnvVar,
+  getSchemaDescriptions,
+  makeConfig,
+  makeEnv,
+  type,
+} from "./index";
+import type { SchemaNode } from "./types";
 
 const TEST_ENV_VAR = "GENENVS_TEST_VALUE";
 
@@ -170,5 +178,42 @@ describe("makeConfig", () => {
     expect(config.paths.every(({ files }) => files === undefined)).toBe(true);
     expect(config.paths[0]).not.toBe(options);
     expect(config.paths[0]).not.toBe(config.paths[1]);
+  });
+});
+
+describe("getSchemaDescriptions", () => {
+  test("extracts shared sub-schemas and chained metadata", () => {
+    const SecretStr = type("string").configure({ secret: true });
+    const Schema = type({
+      a: SecretStr,
+      b: SecretStr,
+      c: type("string").configure({ secret: true }).describe("desc after"),
+      d: type("string").describe("desc before").configure({ secret: true }),
+    });
+    const env = makeEnv(Schema, { a: "1", b: "2", c: "3", d: "4" });
+
+    expect(getSchemaDescriptions(env.$schema)).toEqual({
+      a: { description: "", secret: true },
+      b: { description: "", secret: true },
+      c: { description: "desc after", secret: true },
+      d: { description: "desc before", secret: true },
+    });
+  });
+
+  test("terminates on cyclic schema nodes while preserving metadata", () => {
+    const cyclicNode: SchemaNode = {
+      required: [],
+    };
+    const tokenNode: SchemaNode = {
+      meta: { description: "API token", secret: true },
+    };
+    cyclicNode.required = [
+      { key: "token", value: tokenNode },
+      { key: "self", value: cyclicNode },
+    ];
+
+    expect(getSchemaDescriptions({ json: cyclicNode })).toEqual({
+      token: { description: "API token", secret: true },
+    });
   });
 });

@@ -956,4 +956,21 @@ export { config };
     expect(result.stdout).not.toContain("stage-secret");
     expect(result.stdout).not.toContain("prod-secret");
   });
+
+  test("list does not echo errors thrown while loading an environment", async () => {
+    const projectDir = await mkdtemp(path.join(tmpdir(), "genenvs-list-err-"));
+    await writeFile(
+      path.join(projectDir, "broken.env.ts"),
+      'throw new Error("top-secret-list-value");\n',
+    );
+
+    const result = await runCli(["list", "--cwd", projectDir]);
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain(
+      "broken: environment module could not be loaded",
+    );
+    expect(result.stdout).not.toContain("top-secret-list-value");
+    expect(result.stderr).not.toContain("top-secret-list-value");
+  });
 });

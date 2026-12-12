@@ -272,11 +272,14 @@ export function minimizeKeys(keys: string[]): string[] {
 }
 
 export function getSchemaDescriptions(schema: {
-  configure: () => { json: SchemaNode };
+  json?: SchemaNode;
+  configure?: () => { json: SchemaNode };
 }) {
   const descriptions: Record<string, { description: string; secret: boolean }> =
     {};
-  const conf = schema.configure();
+  const rootJson = schema.json ?? schema.configure?.().json;
+  if (!rootJson) return descriptions;
+  const seen = new WeakSet<object>();
 
   function processFields(fields: Field[], prefix: string) {
     for (const field of fields) {
@@ -286,35 +289,42 @@ export function getSchemaDescriptions(schema: {
   }
 
   function processNode(node: unknown, currentPath: string): void {
-    if (Array.isArray(node)) {
-      for (const child of node) processNode(child, currentPath);
-      return;
-    }
     if (!node || typeof node !== "object") return;
+    if (seen.has(node)) return;
+    seen.add(node);
 
-    const schemaNode = node as SchemaNode;
-    const meta = schemaNode.meta;
-    if (meta !== undefined && currentPath) {
-      const previous = descriptions[currentPath];
-      const description =
-        typeof meta === "string"
-          ? meta || previous?.description || ""
-          : meta.description || previous?.description || "";
-      const secret =
-        previous?.secret === true ||
-        (typeof meta === "object" && meta.secret === true);
-      descriptions[currentPath] = { description, secret };
-    }
+    try {
+      if (Array.isArray(node)) {
+        for (const child of node) processNode(child, currentPath);
+        return;
+      }
 
-    processFields(schemaNode.required ?? [], currentPath);
-    processFields(schemaNode.optional ?? [], currentPath);
+      const schemaNode = node as SchemaNode;
+      const meta = schemaNode.meta;
+      if (meta !== undefined && currentPath) {
+        const previous = descriptions[currentPath];
+        const description =
+          typeof meta === "string"
+            ? meta || previous?.description || ""
+            : meta.description || previous?.description || "";
+        const secret =
+          previous?.secret === true ||
+          (typeof meta === "object" && meta.secret === true);
+        descriptions[currentPath] = { description, secret };
+      }
 
-    for (const [key, child] of Object.entries(schemaNode)) {
-      if (["meta", "required", "optional"].includes(key)) continue;
-      processNode(child, currentPath);
+      processFields(schemaNode.required ?? [], currentPath);
+      processFields(schemaNode.optional ?? [], currentPath);
+
+      for (const [key, child] of Object.entries(schemaNode)) {
+        if (["meta", "required", "optional"].includes(key)) continue;
+        processNode(child, currentPath);
+      }
+    } finally {
+      seen.delete(node);
     }
   }
 
-  processNode(conf.json, "");
+  processNode(rootJson, "");
   return descriptions;
 }

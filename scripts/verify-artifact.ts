@@ -3,6 +3,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rm,
   stat,
   symlink,
   writeFile,
@@ -46,94 +47,107 @@ async function runChecked(command: string[], cwd: string): Promise<string> {
 
 const packageDir = path.resolve(import.meta.dir, "..");
 const temporaryDir = await mkdtemp(path.join(tmpdir(), "genenvs-artifact-"));
-const archive = (
-  await runChecked(
-    [
-      process.execPath,
-      "pm",
-      "pack",
-      "--destination",
-      temporaryDir,
-      "--ignore-scripts",
-      "--quiet",
-    ],
-    packageDir,
-  )
-).trim();
-await runChecked(["tar", "-xzf", archive, "-C", temporaryDir], packageDir);
 
-const packedPackage = path.join(temporaryDir, "package");
-const packedFiles = await readdir(packedPackage, { recursive: true });
-for (const expected of [
-  "package.json",
-  "README.md",
-  "LICENSE",
-  "dist/index.js",
-  "dist/index.d.ts",
-]) {
+try {
+  const archive = (
+    await runChecked(
+      [
+        process.execPath,
+        "pm",
+        "pack",
+        "--destination",
+        temporaryDir,
+        "--ignore-scripts",
+        "--quiet",
+      ],
+      packageDir,
+    )
+  ).trim();
+  await runChecked(["tar", "-xzf", archive, "-C", temporaryDir], packageDir);
+
+  const packedPackage = path.join(temporaryDir, "package");
+  const packedFiles = await readdir(packedPackage, { recursive: true });
+  for (const expected of [
+    "package.json",
+    "README.md",
+    "LICENSE",
+    "dist/index.js",
+    "dist/index.d.ts",
+  ]) {
+    assert(
+      packedFiles.includes(expected),
+      `Packed artifact is missing ${expected}`,
+    );
+  }
   assert(
-    packedFiles.includes(expected),
-    `Packed artifact is missing ${expected}`,
+    !packedFiles.some(
+      (file) => file.includes(".test.") || file.startsWith("src/"),
+    ),
+    "Packed artifact contains source tests",
   );
-}
-assert(
-  !packedFiles.some(
-    (file) => file.includes(".test.") || file.startsWith("src/"),
-  ),
-  "Packed artifact contains source tests",
-);
 
-const manifest = JSON.parse(
-  await readFile(path.join(packedPackage, "package.json"), "utf8"),
-) as {
-  name?: string;
-  main?: string;
-  types?: string;
-  bin?: { genenvs?: string };
-};
-assert(manifest.name === "@atoc/genenvs", "Packed package has the wrong name");
-assert(
-  manifest.main === "./dist/index.js",
-  "Packed package has the wrong entry",
-);
-assert(
-  manifest.types === "./dist/index.d.ts",
-  "Packed package has the wrong types entry",
-);
-assert(
-  manifest.bin?.genenvs === "./dist/index.js",
-  "Packed package has the wrong CLI entry",
-);
+  const manifest = JSON.parse(
+    await readFile(path.join(packedPackage, "package.json"), "utf8"),
+  ) as {
+    name?: string;
+    main?: string;
+    types?: string;
+    bin?: { genenvs?: string };
+  };
+  assert(
+    manifest.name === "@atoc/genenvs",
+    "Packed package has the wrong name",
+  );
+  assert(
+    manifest.main === "./dist/index.js",
+    "Packed package has the wrong entry",
+  );
+  assert(
+    manifest.types === "./dist/index.d.ts",
+    "Packed package has the wrong types entry",
+  );
+  assert(
+    manifest.bin?.genenvs === "./dist/index.js",
+    "Packed package has the wrong CLI entry",
+  );
 
-const packedCli = path.join(packedPackage, "dist/index.js");
-const cliStat = await stat(packedCli);
-assert((cliStat.mode & 0o111) !== 0, "Packed CLI is not executable");
-const help = await run([packedCli, "help"], temporaryDir);
-assert(help.exitCode === 0, `Packed CLI failed:\n${help.stderr}`);
-assert(help.stdout.includes("genenvs [command]"), "Packed CLI help is invalid");
-assert(help.stdout.includes("check"), "Packed CLI check command is missing");
-assert(help.stdout.includes("diff"), "Packed CLI diff command is missing");
-assert(
-  help.stdout.includes("manifest"),
-  "Packed CLI manifest command is missing",
-);
-assert(
-  help.stdout.includes("kubernetes"),
-  "Packed CLI kubernetes command is missing",
-);
-assert(help.stdout.includes("exec"), "Packed CLI exec command is missing");
-assert(
-  help.stdout.includes("--allow-plaintext-secrets"),
-  "Packed CLI secret option is missing",
-);
+  const packedCli = path.join(packedPackage, "dist/index.js");
+  const cliStat = await stat(packedCli);
+  assert((cliStat.mode & 0o111) !== 0, "Packed CLI is not executable");
+  const help = await run([packedCli, "help"], temporaryDir);
+  assert(help.exitCode === 0, `Packed CLI failed:\n${help.stderr}`);
+  assert(
+    help.stdout.includes("genenvs [command]"),
+    "Packed CLI help is invalid",
+  );
+  assert(help.stdout.includes("check"), "Packed CLI check command is missing");
+  assert(help.stdout.includes("diff"), "Packed CLI diff command is missing");
+  assert(
+    help.stdout.includes("manifest"),
+    "Packed CLI manifest command is missing",
+  );
+  assert(
+    help.stdout.includes("kubernetes"),
+    "Packed CLI kubernetes command is missing",
+  );
+  assert(help.stdout.includes("exec"), "Packed CLI exec command is missing");
+  assert(
+    help.stdout.includes("--allow-plaintext-secrets"),
+    "Packed CLI secret option is missing",
+  );
 
-const consumerDir = path.join(temporaryDir, "consumer");
-const installedPackage = path.join(consumerDir, "node_modules/@atoc/genenvs");
-await mkdir(path.dirname(installedPackage), { recursive: true });
-await symlink(packedPackage, installedPackage, "dir");
-await writeFile(
-  path.join(consumerDir, "smoke.ts"),
-  `
+  const consumerDir = path.join(temporaryDir, "consumer");
+  const installedPackage = path.join(consumerDir, "node_modules/@atoc/genenvs");
+  await mkdir(path.dirname(installedPackage), { recursive: true });
+  await symlink(packedPackage, installedPackage, "dir");
+  await symlink(
+    path.join(packageDir, "node_modules/arktype"),
+    path.join(consumerDir, "node_modules/arktype"),
+    "dir",
+  );
+  await writeFile(
+    path.join(consumerDir, "smoke.ts"),
+    `
 import { generateEnv, makeConfig, makeEnv, renderEnv, type } from "@atoc/genenvs";
 
 const Schema = type({ value: "string" });
@@ -168,12 +182,12 @@ if (Bun.YAML.parse(output).value !== "consumer") {
   throw new Error("consumer generation failed");
 }
 `,
-);
-await runChecked([process.execPath, "smoke.ts"], consumerDir);
+  );
+  await runChecked([process.execPath, "smoke.ts"], consumerDir);
 
-await writeFile(
-  path.join(consumerDir, "delivery.env.ts"),
-  `
+  await writeFile(
+    path.join(consumerDir, "delivery.env.ts"),
+    `
 import { makeConfig, makeEnv, type } from "@atoc/genenvs";
 const Schema = type({
   publicValue: "string",
@@ -184,40 +198,65 @@ export const config = makeConfig(
   { file: "config.env", dirs: ["."], prefix: "APP", keys: [".publicValue", ".token"] },
 );
 `,
-);
-const kubernetes = await run(
-  [packedCli, "kubernetes", "delivery", "--allow-plaintext-secrets"],
-  consumerDir,
-);
-assert(
-  kubernetes.exitCode === 0,
-  `Packed Kubernetes command failed:\n${kubernetes.stderr}`,
-);
-assert(
-  kubernetes.stdout.includes('APP_PUBLICVALUE: "visible"') &&
-    kubernetes.stdout.includes('APP_TOKEN: "private-value"'),
-  "Packed Kubernetes output is invalid",
-);
-const executed = await run(
-  [
-    packedCli,
-    "exec",
-    "delivery",
-    "--allow-plaintext-secrets",
-    "--",
-    process.execPath,
-    "-e",
-    "console.log(process.env.APP_PUBLICVALUE + ':' + process.env.APP_TOKEN)",
-  ],
-  consumerDir,
-);
-assert(
-  executed.exitCode === 0,
-  `Packed exec command failed:\n${executed.stderr}`,
-);
-assert(
-  executed.stdout.trim() === "visible:private-value",
-  "Packed exec environment is invalid",
-);
+  );
+  await writeFile(
+    path.join(consumerDir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        target: "ESNext",
+        module: "ESNext",
+        moduleResolution: "bundler",
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+      },
+      include: ["delivery.env.ts"],
+    }),
+  );
+  await runChecked(
+    [
+      path.join(packageDir, "node_modules/.bin/tsc"),
+      "-p",
+      path.join(consumerDir, "tsconfig.json"),
+    ],
+    consumerDir,
+  );
+  const kubernetes = await run(
+    [packedCli, "kubernetes", "delivery", "--allow-plaintext-secrets"],
+    consumerDir,
+  );
+  assert(
+    kubernetes.exitCode === 0,
+    `Packed Kubernetes command failed:\n${kubernetes.stderr}`,
+  );
+  assert(
+    kubernetes.stdout.includes('APP_PUBLICVALUE: "visible"') &&
+      kubernetes.stdout.includes('APP_TOKEN: "private-value"'),
+    "Packed Kubernetes output is invalid",
+  );
+  const executed = await run(
+    [
+      packedCli,
+      "exec",
+      "delivery",
+      "--allow-plaintext-secrets",
+      "--",
+      process.execPath,
+      "-e",
+      "console.log(process.env.APP_PUBLICVALUE + ':' + process.env.APP_TOKEN)",
+    ],
+    consumerDir,
+  );
+  assert(
+    executed.exitCode === 0,
+    `Packed exec command failed:\n${executed.stderr}`,
+  );
+  assert(
+    executed.stdout.trim() === "visible:private-value",
+    "Packed exec environment is invalid",
+  );
 
-console.log(`Verified packed artifact (${packedFiles.length} entries)`);
+  console.log(`Verified packed artifact (${packedFiles.length} entries)`);
+} finally {
+  await rm(temporaryDir, { recursive: true, force: true });
+}

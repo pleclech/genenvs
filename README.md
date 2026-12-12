@@ -27,7 +27,7 @@ A type-safe environment configuration generator built specifically for [Bun.js](
 
 ## Requirements
 
-- [Bun.js](https://bun.sh) >= 1.0.0 (This package uses Bun-specific features)
+- [Bun.js](https://bun.sh) >= 1.3.0 (This package uses Bun-specific features)
 
 ## Features
 
@@ -162,7 +162,8 @@ const AppSchema = type({
     // Arrays
     cors: type("string[]").default(() => ["*"]),
 
-    // Secret metadata controls rendering; it does not encrypt or store values
+    // Secret metadata controls rendering; it does not encrypt or store values.
+    // Chain .configure() / .describe() before .default() (ArkType 3 .default() drops .configure()).
     apiToken: type("string").configure({ secret: true }),
 
     // Or bind a required secret directly from process.env (redacted in check/diff/manifest, fails closed on plaintext output when unset)
@@ -311,6 +312,9 @@ The CLI is implemented as a Bun script, ensuring fast execution:
 ```bash
 # Show help
 genenvs help
+
+# List available projects
+genenvs list
 
 # Generate configuration
 genenvs generate <env-name>

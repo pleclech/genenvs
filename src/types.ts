@@ -1,6 +1,6 @@
 import type { ArkErrors } from "arktype";
 
-declare global {
+declare module "arktype" {
   interface ArkEnv {
     meta(): {
       secret?: boolean;
@@ -84,7 +84,8 @@ export type SchemaNode = {
 
 export type ExportEnvSchema = Record<string, unknown> & {
   $schema: {
-    configure: () => { json: { required?: Field[]; optional?: Field[] } };
+    json?: SchemaNode;
+    configure?: () => { json: SchemaNode };
   };
 };
 
