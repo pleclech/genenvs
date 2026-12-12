@@ -20,7 +20,7 @@ base.env.ts + prod.env.ts  (ArkType schema + environment overrides)
        └── + secrets in memory (sops / CI)    ──▶ .env · .yaml · .toml · .js/.ts · K8s · JSON
 ```
 
-**Contents:** [Installation](#installation) · [Quick Start](#quick-start) · [Secrets](#secrets-secretenv--sops--age) · [Multi-App & Formats](#multi-app-exports--formats) · [CLI Reference](#cli-reference) · [Programmatic API](#programmatic-api) · [Development](#development)
+**Contents:** [Installation](#installation) · [Quick Start](#quick-start) · [Secrets](#secrets-secretenv--sops--age) · [Multi-App & Formats](#multi-app-exports--formats) · [CLI Reference](#cli-reference) · [Programmatic API](#programmatic-api) · [Guides](#guides) · [Development](#development)
 
 ## Installation
 
@@ -168,11 +168,13 @@ Example `genenvs diff stage prod` output:
  API_KEY="[REDACTED]"
 ```
 
-At deploy time, inject decrypted secrets in memory — prefer **diskless** delivery (`exec` / `kubernetes`) over writing plaintext files to disk:
+At deploy time, inject decrypted secrets in memory — prefer **diskless** process injection (`exec`) or GitOps/CI pipelines over writing plaintext files to disk:
 
 ```bash
-# Zero-disk-write: inject into a child process or stream directly to kubectl
+# Zero-disk-write: inject into a child process in memory
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs exec prod --project api --allow-plaintext-secrets -- bun run start'
+
+# Emit ConfigMap + Secret YAML (seal/encrypt for GitOps, or apply in CI)
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs kubernetes prod --project api --allow-plaintext-secrets | kubectl apply -f -'
 
 # Or emit a JSON manifest / write files (add generated secret files to .gitignore!)
@@ -211,6 +213,15 @@ export const config = makeConfig(
     keys: [".workflow.database"],
   },
 );
+```
+
+Produces `scoring/db.yaml` (and `workflow/db.yaml` with `database: "workflow_db"`):
+
+```yaml
+# file generated on: 2026-12-12T08:00:00.000Z - do not edit all modification will be lost !
+
+database: "scoring_db"
+host: "10.0.1.10"
 ```
 
 ### Supported Formats
@@ -302,6 +313,18 @@ for (const artifact of artifacts) {
 }
 ```
 
+Output:
+
+```text
+default env /virtual/output/api/.env
+[
+  { name: "ENV", value: "prod", secret: false },
+  { name: "DB_HOST", value: "10.0.1.10", secret: false },
+  { name: "DB_PASS", value: "[REDACTED]", secret: true },
+  { name: "API_KEY", value: "[REDACTED]", secret: true }
+]
+```
+
 ### `ExportConfig` Options
 
 | Field | Type | Required | Description |
@@ -314,6 +337,11 @@ for (const artifact of artifacts) {
 | `prefix?` | `string` | No | Prefix prepended to flattened `.env` variable names |
 | `stripPrefix?` | `DotPaths<T>` | No | Leading dot-path stripped from keys so one schema serves multiple apps |
 | `header?` | `string` | No | Comment header prepended to generated files |
+
+## Guides
+
+- [Secrets with `sops` + `age`](https://github.com/pleclech/genenvs/blob/main/docs/secrets-with-sops.md) — Step-by-step Age key setup, `.sops.yaml`, in-memory decryption, teammate onboarding, and key rotation.
+- [Delivery Adapters](https://github.com/pleclech/genenvs/blob/main/docs/delivery-adapters.md) — Production patterns for Docker/systemd (`exec`), Kubernetes (`kubernetes`), Ansible RAM-backed extra-vars (`renderEnv` + `/dev/shm`), and static files (`generate`).
 
 ## Development
 

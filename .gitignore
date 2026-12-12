@@ -16,6 +16,8 @@
 !src/**
 !scripts
 !scripts/**
+!docs/
+!docs/**
 !README.md
 !LICENSE
 !CHANGELOG.md
