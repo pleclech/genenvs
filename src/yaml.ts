@@ -28,7 +28,12 @@ export function yamlScalarToString(value: unknown): string | null {
     return String(value);
   }
   if (typeof value === "boolean") return String(value);
-  if (value instanceof Date) return quoteYamlString(value.toISOString());
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      throw new Error("Unsupported YAML value: invalid Date");
+    }
+    return quoteYamlString(value.toISOString());
+  }
   if (Array.isArray(value) && value.length === 0) return "[]";
   if (typeof value === "object" && Object.keys(value).length === 0) return "{}";
   return null;
@@ -71,31 +76,41 @@ function convertYamlArray(
   indent: string,
   descriptions?: Record<string, YamlMeta>,
   parentPath = "",
+  seen: Set<object> = new Set(),
 ): string[] {
-  const lines: string[] = [];
-  const childIndent = currentIndent + indent;
+  if (seen.has(array)) {
+    throw new Error("circular reference in YAML value");
+  }
+  seen.add(array);
+  try {
+    const lines: string[] = [];
+    const childIndent = currentIndent + indent;
 
-  for (const item of array) {
-    const scalar = yamlScalarToString(item);
-    if (scalar !== null) {
-      lines.push(`${currentIndent}- ${scalar}`);
-      continue;
+    for (const item of array) {
+      const scalar = yamlScalarToString(item);
+      if (scalar !== null) {
+        lines.push(`${currentIndent}- ${scalar}`);
+        continue;
+      }
+
+      const itemLines = convertYamlValue(
+        item,
+        childIndent,
+        indent,
+        descriptions,
+        parentPath,
+        seen,
+      );
+      lines.push(
+        `${currentIndent}- ${itemLines[0].substring(childIndent.length)}`,
+      );
+      lines.push(...itemLines.slice(1));
     }
 
-    const itemLines = convertYamlValue(
-      item,
-      childIndent,
-      indent,
-      descriptions,
-      parentPath,
-    );
-    lines.push(
-      `${currentIndent}- ${itemLines[0].substring(childIndent.length)}`,
-    );
-    lines.push(...itemLines.slice(1));
+    return lines;
+  } finally {
+    seen.delete(array);
   }
-
-  return lines;
 }
 
 function convertYamlObject(
@@ -104,30 +119,46 @@ function convertYamlObject(
   indent: string,
   descriptions?: Record<string, YamlMeta>,
   parentPath = "",
+  seen: Set<object> = new Set(),
 ): string[] {
-  const lines: string[] = [];
-  const childIndent = currentIndent + indent;
-
-  for (const [key, value] of Object.entries(obj)) {
-    const fullPath = parentPath ? `${parentPath}.${key}` : key;
-    const { description } = descriptions?.[fullPath] ?? {};
-    if (description) {
-      lines.push(...formatYamlComment(description, currentIndent));
-    }
-
-    const scalar = yamlScalarToString(value);
-    if (scalar !== null) {
-      lines.push(`${currentIndent}${quoteYamlKey(key)}: ${scalar}`);
-      continue;
-    }
-
-    lines.push(`${currentIndent}${quoteYamlKey(key)}:`);
-    lines.push(
-      ...convertYamlValue(value, childIndent, indent, descriptions, fullPath),
-    );
+  if (seen.has(obj)) {
+    throw new Error("circular reference in YAML value");
   }
+  seen.add(obj);
+  try {
+    const lines: string[] = [];
+    const childIndent = currentIndent + indent;
 
-  return lines;
+    for (const [key, value] of Object.entries(obj)) {
+      const fullPath = parentPath ? `${parentPath}.${key}` : key;
+      const { description } = descriptions?.[fullPath] ?? {};
+      if (description) {
+        lines.push(...formatYamlComment(description, currentIndent));
+      }
+
+      const scalar = yamlScalarToString(value);
+      if (scalar !== null) {
+        lines.push(`${currentIndent}${quoteYamlKey(key)}: ${scalar}`);
+        continue;
+      }
+
+      lines.push(`${currentIndent}${quoteYamlKey(key)}:`);
+      lines.push(
+        ...convertYamlValue(
+          value,
+          childIndent,
+          indent,
+          descriptions,
+          fullPath,
+          seen,
+        ),
+      );
+    }
+
+    return lines;
+  } finally {
+    seen.delete(obj);
+  }
 }
 
 function convertYamlValue(
@@ -136,6 +167,7 @@ function convertYamlValue(
   indent: string,
   descriptions?: Record<string, YamlMeta>,
   parentPath = "",
+  seen: Set<object> = new Set(),
 ): string[] {
   const scalar = yamlScalarToString(value);
   if (scalar !== null) return [currentIndent + scalar];
@@ -147,6 +179,7 @@ function convertYamlValue(
       indent,
       descriptions,
       parentPath,
+      seen,
     );
   }
 
@@ -157,6 +190,7 @@ function convertYamlValue(
       indent,
       descriptions,
       parentPath,
+      seen,
     );
   }
 

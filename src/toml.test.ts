@@ -416,4 +416,24 @@ describe("TOML Serialization", () => {
       expect(await readFile(target, "utf8")).toBe("keep me");
     },
   );
+
+  test("rejects circular references before touching the target", async () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const CyclicSchema = type({ obj: "unknown" });
+    const env = makeEnv(CyclicSchema, { obj: cyclic });
+    const config = makeConfig(env, {
+      file: "cyclic.toml",
+      dirs: ["."],
+      keys: [".obj"],
+    });
+    await expect(
+      generateEnv(config, {
+        dryRun: true,
+        envName: "cyclic",
+        outputRoot: tempDir,
+        writer,
+      }),
+    ).rejects.toThrow(/circular reference in TOML value/i);
+  });
 });

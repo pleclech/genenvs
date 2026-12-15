@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
+import { printUnifiedHunkDiff } from "./diff";
 import {
   envVar,
   getEnvVar,
   getSchemaDescriptions,
   makeConfig,
   makeEnv,
+  renderEnv,
   type,
 } from "./index";
 import type { SchemaNode } from "./types";
@@ -24,7 +26,7 @@ describe("getEnvVar", () => {
     expect(getEnvVar(TEST_ENV_VAR, "fallback")).toBe("configured");
   });
 
-  test("preserves valid numeric values and falls back for invalid values", () => {
+  test("preserves valid numeric values and throws on invalid values", () => {
     process.env[TEST_ENV_VAR] = "0";
     expect(getEnvVar(TEST_ENV_VAR, 42)).toBe(0);
 
@@ -33,32 +35,42 @@ describe("getEnvVar", () => {
     expect(envVar(TEST_ENV_VAR, 42)()).toBe(12.5);
 
     process.env[TEST_ENV_VAR] = "Infinity";
-    expect(getEnvVar(TEST_ENV_VAR, 42)).toBe(42);
+    expect(() => getEnvVar(TEST_ENV_VAR, 42)).toThrow(
+      `invalid numeric environment variable <${TEST_ENV_VAR}>`,
+    );
 
     process.env[TEST_ENV_VAR] = "not-a-number";
-    expect(getEnvVar(TEST_ENV_VAR, 42)).toBe(42);
+    expect(() => getEnvVar(TEST_ENV_VAR, 42)).toThrow(
+      `invalid numeric environment variable <${TEST_ENV_VAR}>`,
+    );
 
     process.env[TEST_ENV_VAR] = "   ";
-    expect(getEnvVar(TEST_ENV_VAR, 42)).toBe(42);
+    expect(() => getEnvVar(TEST_ENV_VAR, 42)).toThrow(
+      `invalid numeric environment variable <${TEST_ENV_VAR}>`,
+    );
 
     delete process.env[TEST_ENV_VAR];
     expect(getEnvVar(TEST_ENV_VAR, 42)).toBe(42);
   });
 
-  test("recognizes boolean values and falls back for unrecognized values", () => {
-    for (const value of ["true", "TRUE", "1"]) {
+  test("recognizes boolean values and throws on unrecognized values", () => {
+    for (const value of ["true", "TRUE", "1", " true "]) {
       process.env[TEST_ENV_VAR] = value;
       expect(getEnvVar(TEST_ENV_VAR, false)).toBe(true);
     }
 
-    for (const value of ["false", "FALSE", "0"]) {
+    for (const value of ["false", "FALSE", "0", " 0 "]) {
       process.env[TEST_ENV_VAR] = value;
       expect(getEnvVar(TEST_ENV_VAR, true)).toBe(false);
     }
 
     process.env[TEST_ENV_VAR] = "not-a-boolean";
-    expect(getEnvVar(TEST_ENV_VAR, true)).toBe(true);
-    expect(envVar(TEST_ENV_VAR, true)()).toBe(true);
+    expect(() => getEnvVar(TEST_ENV_VAR, true)).toThrow(
+      `invalid boolean environment variable <${TEST_ENV_VAR}>`,
+    );
+    expect(() => envVar(TEST_ENV_VAR, true)()).toThrow(
+      `invalid boolean environment variable <${TEST_ENV_VAR}>`,
+    );
 
     delete process.env[TEST_ENV_VAR];
     expect(getEnvVar(TEST_ENV_VAR, true)).toBe(true);
@@ -154,6 +166,43 @@ describe("makeEnv", () => {
     expect(merged.host).toBe("override.internal");
     expect(merged.port).toBe(5433);
   });
+
+  test("preserves Date and array leaf types in DeepPartial overrides and DotPaths", () => {
+    const Schema = type({
+      releasedAt: "Date",
+      tags: "string[]",
+      nested: {
+        label: "string",
+      },
+    });
+    const baseDate = new Date("2026-01-01T00:00:00.000Z");
+    const overrideDate = new Date("2026-06-01T00:00:00.000Z");
+    const base = makeEnv(Schema, {
+      releasedAt: baseDate,
+      tags: ["alpha", "beta"],
+      nested: { label: "base" },
+    });
+
+    const overridden = makeEnv(Schema, base, {
+      releasedAt: overrideDate,
+      tags: ["gamma"],
+    });
+
+    expect(overridden.releasedAt).toEqual(overrideDate);
+    expect(overridden.tags).toEqual(["gamma"]);
+    expect(overridden.nested.label).toBe("base");
+
+    const cfg = makeConfig(overridden, {
+      file: "config.yaml",
+      dirs: ["."],
+      keys: [".releasedAt", ".tags", ".nested.label"],
+    });
+    expect(cfg.paths[0].keys).toEqual([
+      ".releasedAt",
+      ".tags",
+      ".nested.label",
+    ]);
+  });
 });
 
 describe("makeConfig", () => {
@@ -178,6 +227,33 @@ describe("makeConfig", () => {
     expect(config.paths.every(({ files }) => files === undefined)).toBe(true);
     expect(config.paths[0]).not.toBe(options);
     expect(config.paths[0]).not.toBe(config.paths[1]);
+  });
+
+  test("withEnv returns a new config without mutating the base config", () => {
+    const Schema = type({ value: "string" });
+    const baseEnv = makeEnv(Schema, { value: "base" });
+    const stageEnv = makeEnv(Schema, baseEnv, { value: "stage" });
+    const prodEnv = makeEnv(Schema, baseEnv, { value: "prod" });
+
+    const baseConfig = makeConfig(baseEnv, {
+      file: "config.env",
+      dirs: ["."],
+      keys: [".value"],
+    });
+    const stageConfig = baseConfig.withEnv(stageEnv);
+    const prodConfig = baseConfig.withEnv(prodEnv);
+
+    expect(baseConfig.env.value).toBe("base");
+    expect(stageConfig.env.value).toBe("stage");
+    expect(prodConfig.env.value).toBe("prod");
+    expect(stageConfig).not.toBe(baseConfig);
+    expect(prodConfig).not.toBe(stageConfig);
+
+    stageConfig.paths[0].dirs.push("extra");
+    stageConfig.paths[0].keys.push(".value");
+    expect(baseConfig.paths[0].dirs).toEqual(["."]);
+    expect(prodConfig.paths[0].dirs).toEqual(["."]);
+    expect(prodConfig.paths[0].keys).toEqual([".value"]);
   });
 });
 
@@ -215,5 +291,58 @@ describe("getSchemaDescriptions", () => {
     expect(getSchemaDescriptions({ json: cyclicNode })).toEqual({
       token: { description: "API token", secret: true },
     });
+  });
+});
+
+describe("printUnifiedHunkDiff", () => {
+  test("reports trailing-newline-only differences instead of emitting empty output", () => {
+    const logged: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logged.push(args.join(" "));
+    };
+    try {
+      printUnifiedHunkDiff('HOST="a"', 'HOST="a"\n');
+    } finally {
+      console.log = originalLog;
+    }
+
+    expect(logged).toEqual([
+      "@@ -1,1 +1,1 @@",
+      '-HOST="a"',
+      "\\ No newline at end of file",
+      '+HOST="a"',
+    ]);
+  });
+});
+
+describe("getValueFromPath error safety", () => {
+  test("does not leak parent values when a path segment is missing", () => {
+    const Schema = type({ secretString: "string" });
+    const env = makeEnv(Schema, { secretString: "sensitive-parent-value" });
+    const config = makeConfig(env, {
+      file: "out.env",
+      dirs: ["."],
+      keys: [".secretString.missing" as ".secretString"],
+    });
+
+    let caughtError: unknown;
+    try {
+      renderEnv(config, {
+        generatedAt: new Date(0),
+        outputRoot: ".",
+        secrets: "redact",
+      });
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toBeInstanceOf(Error);
+    expect((caughtError as Error).message).toBe(
+      "path segment <missing> not found",
+    );
+    expect((caughtError as Error).message).not.toContain(
+      "sensitive-parent-value",
+    );
   });
 });

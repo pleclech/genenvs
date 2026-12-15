@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 
 import "./types";
-import { generateEnvByName, runCli } from "./cli";
+import { generateEnvByName, runCli, VERSION } from "./cli";
 
 export { ArkErrors, type } from "arktype";
+export { VERSION };
 export { generateEnv, renderEnv } from "./render";
 export {
   getSchemaDescriptions,
@@ -22,6 +23,8 @@ export type {
   ExportConfig,
   ExportEnv,
   ExportEnvSchema,
+  GenerateEnvByNameOptions,
+  GenerateEnvOptions,
   PathsToStringProps,
   Prettify,
   RenderEnvOptions,

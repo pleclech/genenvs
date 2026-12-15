@@ -4,6 +4,36 @@ All notable changes to `@atoc/genenvs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.2.0]
+
+### Added
+- Immutable `ExportEnv.withEnv(env)` method on configs returned by `makeConfig()` (deprecating mutable `setEnv(env)`).
+- Options-object overloads `generateEnv(config, options)` and `generateEnvByName(options)` (`GenerateEnvOptions` / `GenerateEnvByNameOptions`), keeping legacy positional signatures as `@deprecated` overloads.
+- `genenvs diff <env> --disk` (with `--rebase`, `--flat`, and `--no-env-comments`) to detect drift between rendered configurations and committed files on disk.
+- `genenvs docs <env> [--format md|env-example|json-schema]` to generate Markdown variable tables, `.env.example` templates with safe quoting, and sanitized JSON Schema (Draft 2020-12).
+- `genenvs secrets <env> [--verify]` to inventory required secret fields across all output formats and preflight-check all `sourceEnv` variables in one pass.
+- `--secrets-json <path|->` and `--secrets-yaml <path|->` options on `generate`, `manifest`, `kubernetes`, `exec`, and `secrets` to inject decrypted secrets in memory from files or stdin without touching `process.env` or disk.
+- `genenvs generate <env> --watch` for automatic debounced regeneration on `*.env.ts` changes with clean `SIGINT`/`SIGTERM` shutdown.
+- `genenvs --version`, `-v`, and `version` command plus exported `VERSION` constant, `description?: string` on `RenderedEnvVariable`, `hasSecrets?: boolean` on `RenderedEnvFile`, and `build:binary` npm script for standalone `bun build --compile` binaries.
+
+### Security
+- Enforced `0600` file permissions on secret-bearing generated files (including when replacing existing `0644` files on disk).
+- Redacted single- and multi-line `.env` secret values on disk in `diff --disk` and failed closed on secret-bearing non-`.env` files.
+- Sanitized `docs --format json-schema` output by stripping `default` and `examples` across properties, `$defs`, and `definitions` on secret fields while marking them `writeOnly: true` and `x-source-env`.
+- Switched root/intermediate render and JS serializer accumulators to `Object.create(null)` and removed parent-value interpolation from `getValueFromPath` errors.
+
+### Changed
+- `getEnvVar` / `envVar` now throw clear errors on malformed numeric or boolean `process.env` values instead of silently falling back to defaults (while trimming whitespace on boolean values).
+- CLI now rejects unsupported flags (`--dry-run`, `--allow-plaintext-secrets`, `--project`, `--rebase`, `--no-env-comments`, `--verify`, `--watch`, `--secrets-json`, `--secrets-yaml`) on commands where they do not apply.
+- Updated `genenvs init` templates to use `baseConfig.withEnv(...)`.
+
+### Fixed
+- Preserved `Date`, arrays, and functions as leaf types in `DeepPartial`, `DeepPartialReadonly`, and `DotPaths`.
+- Fixed `.describe(...)` comment lookups for `.env` schema keys containing underscores by preserving nested structure into `flattenObject`.
+- Added circular-reference detection across JS, YAML, and TOML serializers, invalid `Date` rejection in JS and YAML serializers, and control-character escaping in JS comments.
+- Fixed `printUnifiedHunkDiff` to emit `\ No newline at end of file` hunks when files differ only in trailing newlines.
+- Forwarded `SIGINT` and `SIGTERM` to child processes spawned by `genenvs exec`.
+
 ## [2.1.0]
 
 ### Added

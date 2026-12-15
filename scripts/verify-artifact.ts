@@ -90,6 +90,7 @@ try {
     await readFile(path.join(packedPackage, "package.json"), "utf8"),
   ) as {
     name?: string;
+    version?: string;
     main?: string;
     types?: string;
     bin?: { genenvs?: string };
@@ -122,6 +123,20 @@ try {
   );
   assert(help.stdout.includes("check"), "Packed CLI check command is missing");
   assert(help.stdout.includes("diff"), "Packed CLI diff command is missing");
+  assert(help.stdout.includes("docs"), "Packed CLI docs command is missing");
+  assert(
+    help.stdout.includes("secrets"),
+    "Packed CLI secrets command is missing",
+  );
+  assert(help.stdout.includes("--disk"), "Packed CLI --disk option is missing");
+  assert(
+    help.stdout.includes("--secrets-yaml"),
+    "Packed CLI --secrets-yaml option is missing",
+  );
+  assert(
+    help.stdout.includes("--watch"),
+    "Packed CLI --watch option is missing",
+  );
   assert(
     help.stdout.includes("manifest"),
     "Packed CLI manifest command is missing",
@@ -134,6 +149,15 @@ try {
   assert(
     help.stdout.includes("--allow-plaintext-secrets"),
     "Packed CLI secret option is missing",
+  );
+  const version = await run([packedCli, "--version"], temporaryDir);
+  assert(
+    version.exitCode === 0,
+    `Packed CLI --version failed:\n${version.stderr}`,
+  );
+  assert(
+    version.stdout.trim() === manifest.version,
+    `Packed CLI version ${version.stdout.trim()} does not match package.json ${manifest.version}`,
   );
 
   const consumerDir = path.join(temporaryDir, "consumer");
@@ -171,16 +195,39 @@ if (
 ) {
   throw new Error("consumer rendering failed");
 }
-let output = "";
-await generateEnv(true, "consumer", config, "", import.meta.path, ".", {
-  write(chunk) {
-    output += chunk;
-    return true;
-  },
-}, true);
-if (Bun.YAML.parse(output).value !== "consumer") {
-  throw new Error("consumer generation failed");
-}
+    let output = "";
+    await generateEnv(config, {
+      dryRun: true,
+      envName: "consumer",
+      outputRoot: ".",
+      fileIndent: "",
+      sourceModulePath: import.meta.path,
+      noEnvComments: true,
+      writer: {
+        write(chunk) {
+          output += chunk;
+          return true;
+        },
+      },
+    });
+    if (Bun.YAML.parse(output).value !== "consumer") {
+      throw new Error("consumer generation failed");
+    }
+    const NextSchema = type({ value: "string" });
+    const nextConfig = makeConfig(makeEnv(NextSchema, { value: "base" }), {
+      file: "config.yaml",
+      dirs: ["."],
+      keys: [".value"],
+    }).withEnv(makeEnv(NextSchema, { value: "immutable" }));
+    const [nextRendered] = renderEnv(nextConfig, {
+      generatedAt: new Date("2026-01-02T03:04:05.000Z"),
+      noEnvComments: true,
+      outputRoot: ".",
+      secrets: "redact",
+    });
+    if (Bun.YAML.parse(nextRendered.content).value !== "immutable") {
+      throw new Error("consumer withEnv failed");
+    }
 `,
   );
   await runChecked([process.execPath, "smoke.ts"], consumerDir);
@@ -254,6 +301,33 @@ export const config = makeConfig(
   assert(
     executed.stdout.trim() === "visible:private-value",
     "Packed exec environment is invalid",
+  );
+
+  const docs = await run([packedCli, "docs", "delivery"], consumerDir);
+  assert(docs.exitCode === 0, `Packed docs command failed:\n${docs.stderr}`);
+  assert(
+    docs.stdout.includes("| default | `APP_TOKEN` | [REDACTED] | yes |"),
+    "Packed docs output is invalid",
+  );
+
+  const jsonSchema = await run(
+    [packedCli, "docs", "delivery", "--format", "json-schema"],
+    consumerDir,
+  );
+  assert(
+    jsonSchema.exitCode === 0,
+    `Packed json-schema command failed:\n${jsonSchema.stderr}`,
+  );
+  assert(
+    !jsonSchema.stdout.includes("private-value"),
+    "Packed json-schema leaked secret value",
+  );
+  const parsedSchema = JSON.parse(jsonSchema.stdout) as {
+    properties?: { token?: { writeOnly?: boolean } };
+  };
+  assert(
+    parsedSchema.properties?.token?.writeOnly === true,
+    "Packed json-schema missing writeOnly on secret field",
   );
 
   console.log(`Verified packed artifact (${packedFiles.length} entries)`);

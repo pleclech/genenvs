@@ -10,7 +10,7 @@ interface SerializeOptions {
   noComments?: boolean;
 }
 
-function quoteEnvString(value: string): string {
+export function quoteEnvString(value: string): string {
   const escapedExpansion = value.replace(/\$/g, "\\$");
 
   if (!value.includes('"') && !value.includes("\\")) {
@@ -61,14 +61,21 @@ function serializeEnvValue(value: unknown): string {
     : stringValue;
 }
 
+type FlattenedEnvEntry = {
+  value: unknown;
+  dotPath: string;
+};
+
 function flattenObject(
   obj: Record<string, unknown>,
   parentKey = "",
-  result: Record<string, unknown> = Object.create(null),
+  parentDotPath = "",
+  result: Record<string, FlattenedEnvEntry> = Object.create(null),
   seen: Set<object> = new Set(),
-): Record<string, unknown> {
+): Record<string, FlattenedEnvEntry> {
   for (const [key, value] of Object.entries(obj)) {
     const newKey = parentKey ? `${parentKey}_${key}` : key;
+    const newDotPath = parentDotPath ? `${parentDotPath}.${key}` : key;
 
     if (value && typeof value === "object" && !Array.isArray(value)) {
       if (seen.has(value)) {
@@ -79,11 +86,17 @@ function flattenObject(
         if (Object.hasOwn(result, newKey)) {
           throw new Error(`duplicate ENV key <${newKey.toUpperCase()}>`);
         }
-        result[newKey] = value;
+        result[newKey] = { value, dotPath: newDotPath };
       } else {
         seen.add(value);
         try {
-          flattenObject(value as Record<string, unknown>, newKey, result, seen);
+          flattenObject(
+            value as Record<string, unknown>,
+            newKey,
+            newDotPath,
+            result,
+            seen,
+          );
         } finally {
           seen.delete(value);
         }
@@ -92,14 +105,14 @@ function flattenObject(
       if (Object.hasOwn(result, newKey)) {
         throw new Error(`duplicate ENV key <${newKey.toUpperCase()}>`);
       }
-      result[newKey] = value;
+      result[newKey] = { value, dotPath: newDotPath };
     }
   }
 
   return result;
 }
 
-function escapeCommentControlCharacters(value: string): string {
+export function escapeCommentControlCharacters(value: string): string {
   return Array.from(value, (character) => {
     const code = character.charCodeAt(0);
     const isDisallowedControl =
@@ -143,12 +156,11 @@ export function serializeEnvObject(
   const descriptions = options.descriptions;
   const emittedKeys = new Set<string>();
 
-  for (const [key, value] of Object.entries(flattened)) {
+  for (const [key, entry] of Object.entries(flattened)) {
     const prefix = options.prefix ? `${options.prefix}_` : "";
     let comment = "";
     if (!options.noComments) {
-      const path = key.split("_").join(".");
-      const { description } = descriptions?.[path] ?? {};
+      const { description } = descriptions?.[entry.dotPath] ?? {};
       comment = description ? `${formatEnvComment(description)}\n` : "";
     }
     const emittedKey = `${prefix}${key.toUpperCase()}`;
@@ -156,7 +168,7 @@ export function serializeEnvObject(
       throw new Error(`duplicate ENV key <${emittedKey}>`);
     }
     emittedKeys.add(emittedKey);
-    lines.push(`${comment}${emittedKey}=${serializeEnvValue(value)}`);
+    lines.push(`${comment}${emittedKey}=${serializeEnvValue(entry.value)}`);
   }
 
   return lines.join("\n");

@@ -1,6 +1,6 @@
 {
   "name": "@atoc/genenvs",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "license": "Apache-2.0",
   "author": {
     "name": "pleclech"
@@ -13,6 +13,7 @@
     "format": "biome format .",
     "format:fix": "biome format --write .",
     "build": "rm -rf ./dist && bun build src/index.ts --target=bun --outdir=./dist/ && tsc -p tsconfig.build.json",
+    "build:binary": "bun build src/index.ts --compile --outfile=./dist/genenvs",
     "artifact:check": "bun scripts/verify-artifact.ts",
     "release:check": "bun install --frozen-lockfile && bun run typecheck && bun run lint && bun run format && bun run test && bun run build && bun run artifact:check",
     "ci:build": "bun run release:check",

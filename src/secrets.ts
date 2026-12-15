@@ -27,12 +27,21 @@ export function getEnvVar(
 
   switch (typeof defaultValue) {
     case "number": {
-      if (val.trim() === "") return defaultValue;
+      if (val.trim() === "") {
+        throw new Error(
+          `invalid numeric environment variable <${name}>: expected finite number, received <${val}>`,
+        );
+      }
       const numberValue = Number(val);
-      return Number.isFinite(numberValue) ? numberValue : defaultValue;
+      if (!Number.isFinite(numberValue)) {
+        throw new Error(
+          `invalid numeric environment variable <${name}>: expected finite number, received <${val}>`,
+        );
+      }
+      return numberValue;
     }
     case "boolean":
-      switch (val.toLowerCase()) {
+      switch (val.trim().toLowerCase()) {
         case "true":
         case "1":
           return true;
@@ -40,7 +49,9 @@ export function getEnvVar(
         case "0":
           return false;
         default:
-          return defaultValue;
+          throw new Error(
+            `invalid boolean environment variable <${name}>: expected true, false, 1, or 0, received <${val}>`,
+          );
       }
     default:
       return val;
@@ -118,18 +129,33 @@ export function assertNoMissingSecrets(
   }
 }
 
+let secretOverrides: ReadonlyMap<string, string> | null = null;
+
+export function setSecretOverrides(
+  overrides: ReadonlyMap<string, string> | null,
+): void {
+  secretOverrides = overrides;
+}
+
+export function getSecretValue(name: string): string | undefined {
+  if (secretOverrides?.has(name)) {
+    return secretOverrides.get(name);
+  }
+  return process.env[name];
+}
+
 /**
  * Creates a lazy required secret environment variable getter.
- * Resolves to process.env[name] when non-empty; otherwise emits an internal
- * marker that is redacted in preview/diff/check/manifest and fails closed when
- * plaintext secret rendering is requested.
+ * Resolves to process.env[name] (or in-memory secret overrides) when non-empty;
+ * otherwise emits an internal marker that is redacted in preview/diff/check/manifest
+ * and fails closed when plaintext secret rendering is requested.
  */
 export function secretEnvVar(name: string): () => string {
   if (name.trim().length === 0) {
     throw new Error("secret environment variable name must be non-empty");
   }
   return () => {
-    const val = process.env[name];
+    const val = getSecretValue(name);
     return val !== undefined && val !== ""
       ? val
       : `${MISSING_SECRET_PREFIX}${name}`;

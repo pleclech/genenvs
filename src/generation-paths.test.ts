@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   generateEnv,
+  generateEnvByName,
   makeConfig,
   makeEnv,
   renderEnv,
@@ -559,7 +560,12 @@ describe("generation destination safety", () => {
     });
     expect(envArtifact?.variables).toEqual([
       { name: "DATABASE", value: "main", secret: false },
-      { name: "DATABASES_MAIN_HOST", value: "127.0.0.1", secret: false },
+      {
+        name: "DATABASES_MAIN_HOST",
+        value: "127.0.0.1",
+        secret: false,
+        description: "Database host",
+      },
       { name: "DATABASES_MAIN_PASSWORD", value: "[REDACTED]", secret: true },
     ]);
 
@@ -891,6 +897,7 @@ describe("generation destination safety", () => {
           value: "[REDACTED]",
           secret: true,
           sourceEnv: envKey,
+          description: "Primary database password",
         },
       ]);
     } finally {
@@ -900,6 +907,112 @@ describe("generation destination safety", () => {
         process.env[envKey] = original;
       }
     }
+  });
+
+  test("generateEnv and generateEnvByName accept options objects", async () => {
+    const projectDir = await mkdtemp(joinTmp("genenvs-options-api-"));
+    const outDir = await mkdtemp(joinTmp("genenvs-options-out-"));
+    const Schema = type({ host: "string", port: "number.integer" });
+    const env = makeEnv(Schema, { host: "api.internal", port: 8080 });
+    const config = makeConfig(env, {
+      file: "config.env",
+      dirs: ["."],
+      keys: [".host", ".port"],
+    });
+
+    let dryOutput = "";
+    await generateEnv(config, {
+      envName: "local",
+      outputRoot: outDir,
+      dryRun: true,
+      noEnvComments: true,
+      writer: {
+        write(chunk) {
+          dryOutput += chunk;
+          return true;
+        },
+      },
+    });
+    expect(dryOutput).toBe('HOST="api.internal"\nPORT=8080\n');
+
+    await generateEnv(config, {
+      envName: "local",
+      outputRoot: outDir,
+      noEnvComments: true,
+    });
+    expect(await readFile(path.join(outDir, "config.env"), "utf8")).toBe(
+      'HOST="api.internal"\nPORT=8080\n',
+    );
+
+    const moduleOutDir = await mkdtemp(joinTmp("genenvs-options-mod-out-"));
+    await writeFile(
+      path.join(projectDir, "dev.env.ts"),
+      `
+import { makeConfig, makeEnv, type } from ${JSON.stringify(path.resolve(import.meta.dir, "index.ts"))};
+const Schema = type({ host: "string" });
+export const config = makeConfig(makeEnv(Schema, { host: "dev.internal" }), {
+  file: "app.env",
+  dirs: ["."],
+  keys: [".host"],
+});
+`,
+    );
+
+    await generateEnvByName({
+      envName: "dev",
+      cwd: projectDir,
+      outputRoot: moduleOutDir,
+      noEnvComments: true,
+    });
+    expect(await readFile(path.join(moduleOutDir, "app.env"), "utf8")).toBe(
+      'HOST="dev.internal"\n',
+    );
+  });
+
+  test("enforces 0600 permissions on secret-bearing generated files even when replacing 0644 targets", async () => {
+    const outDir = await mkdtemp(joinTmp("genenvs-secret-mode-"));
+    const SecretSchema = type({
+      host: "string",
+      token: type("string").configure({ secret: true }),
+    });
+    const secretConfig = makeConfig(
+      makeEnv(SecretSchema, { host: "api.internal", token: "top-secret" }),
+      { file: "secret.env", dirs: ["."], keys: [".host", ".token"] },
+    );
+    const secretTarget = path.join(outDir, "secret.env");
+
+    await generateEnv(secretConfig, {
+      envName: "prod",
+      outputRoot: outDir,
+      noEnvComments: true,
+      allowPlaintextSecrets: true,
+    });
+    expect((await stat(secretTarget)).mode & 0o777).toBe(0o600);
+
+    await chmod(secretTarget, 0o644);
+    await generateEnv(secretConfig, {
+      envName: "prod",
+      outputRoot: outDir,
+      noEnvComments: true,
+      allowPlaintextSecrets: true,
+    });
+    expect((await stat(secretTarget)).mode & 0o777).toBe(0o600);
+
+    const PublicSchema = type({ host: "string" });
+    const publicConfig = makeConfig(
+      makeEnv(PublicSchema, { host: "public.internal" }),
+      { file: "public.env", dirs: ["."], keys: [".host"] },
+    );
+    const publicTarget = path.join(outDir, "public.env");
+    await writeFile(publicTarget, "old\n");
+    await chmod(publicTarget, 0o644);
+
+    await generateEnv(publicConfig, {
+      envName: "prod",
+      outputRoot: outDir,
+      noEnvComments: true,
+    });
+    expect((await stat(publicTarget)).mode & 0o777).toBe(0o644);
   });
 });
 

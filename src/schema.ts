@@ -106,6 +106,30 @@ export function trimEnd(str: string, char: string): string {
   return _str;
 }
 
+function buildExportEnv<T extends ExportEnvSchema>(
+  currentEnv: T,
+  currentPaths: Prettify<ExportConfig<DotPaths<T>>>[],
+): Prettify<ExportEnv<T>> {
+  const clonedPaths = currentPaths.map((config) => ({
+    ...config,
+    dirs: [...config.dirs],
+    keys: [...config.keys],
+  }));
+
+  const r: Prettify<ExportEnv<T>> = {
+    env: currentEnv,
+    paths: clonedPaths,
+    withEnv(nextEnv) {
+      return buildExportEnv(nextEnv, clonedPaths);
+    },
+    setEnv(nextEnv) {
+      r.env = nextEnv;
+    },
+  };
+
+  return r;
+}
+
 /**
  * Creates a configuration object for managing environment variables
  * @template T - Type of the environment object
@@ -124,15 +148,7 @@ export function makeConfig<T extends ExportEnvSchema>(
     })),
   );
 
-  const r = {
-    env,
-    paths,
-    setEnv<E extends T>(env: E) {
-      r.env = env;
-    },
-  };
-
-  return r;
+  return buildExportEnv(env, paths);
 }
 
 /**
@@ -214,7 +230,7 @@ export function getValueFromPath(o: unknown, paths: string[]): unknown {
       p = (p as { [key: string]: unknown })[pathSegment];
       continue;
     }
-    throw new Error(`${pathSegment} not found in ${p}`);
+    throw new Error(`path segment <${pathSegment}> not found`);
   }
 
   return p;

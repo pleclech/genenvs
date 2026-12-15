@@ -94,9 +94,8 @@ export const localEnv = makeEnv(EnvSchema, baseEnv, {
   database: { port: 5433 },
 });
 
-// Rebinds the shared export list to localEnv (genenvs snapshots each module's config on load)
-baseConfig.setEnv(localEnv);
-export const config = baseConfig;
+// Returns a new config bound to localEnv without mutating baseConfig
+export const config = baseConfig.withEnv(localEnv);
 ```
 
 3. Generate files:
@@ -249,6 +248,9 @@ Schema `.describe(...)` annotations are emitted as comments across all file form
 | --- | --- | --- |
 | `genenvs check` | Validate all `*.env.ts` schemas, paths, and serializers | Never prints values; hides raw import error messages to avoid secret leaks (run `bun <env>.env.ts` locally for the full stack trace) |
 | `genenvs diff <left> <right>` | Print unified hunk diffs (`@@ ... @@`) across two envs | Redacts secrets as `[REDACTED]`; exits `0` when identical, `1` when different |
+| `genenvs diff <env> --disk` | Compare rendered output against committed files on disk (ignoring generated timestamp headers) | Redacts secret `.env` keys from disk before diffing; refuses secret-bearing non-`.env` files; exits `0` when in sync, `1` on drift or missing files |
+| `genenvs docs <env>` | Print variable documentation as a Markdown table (`--format md`), `.env.example` (`--format env-example`), or JSON Schema (`--format json-schema`) | Redacts secrets (`[REDACTED]` in Markdown, empty in `.env.example`, `writeOnly: true` with no `default` in JSON Schema) |
+| `genenvs secrets <env>` | List required secret environment variables (or verify availability with `--verify`) | Never prints secret values; `--verify` exits `1` listing all missing secrets |
 | `genenvs list` | List projects, files, and keys across `*.env.ts` (skips `base.env.ts`) | Hides raw import error messages; exits `1` on failure |
 | `genenvs init` | Scaffold `env-examples/` (`base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`) | Fails without overwriting if any target file exists |
 
@@ -256,7 +258,7 @@ Schema `.describe(...)` annotations are emitted as comments across all file form
 
 | Command | Description | Secrets behavior |
 | --- | --- | --- |
-| `genenvs generate <env>` | Write configured files (`--dry-run` previews without writing) | Rejects marked secrets unless `--allow-plaintext-secrets` (`--dry-run` redacts) |
+| `genenvs generate <env>` | Write configured files (`--dry-run` previews without writing, `--watch` regenerates on `*.env.ts` changes) | Rejects marked secrets unless `--allow-plaintext-secrets` (`--dry-run` redacts) |
 | `genenvs manifest <env>` | Print deterministic JSON (`schemaVersion: 1`) on stdout | Redacts by default; requires `--allow-plaintext-secrets` for plaintext |
 | `genenvs kubernetes <env>` | Stream deterministic K8s `ConfigMap` / `Secret` YAML on stdout (`--only`, `--namespace`) | `--only configmap` needs no secret decryption; `Secret` emission requires `--allow-plaintext-secrets` |
 | `genenvs exec <env> -- <cmd...>` | Spawn `<command...>` with `.env` vars injected directly (no shell/files) | Requires `--allow-plaintext-secrets` when secret fields are selected; returns child exit code |
@@ -268,9 +270,16 @@ Run `genenvs help` (or `genenvs --help`) for inline usage. Options with values a
 | Option | Commands | Description |
 | --- | --- | --- |
 | `--cwd <path>` | All | Working directory containing `*.env.ts` modules (default: `.`) |
-| `--project <names>` | `generate`, `check`, `diff`, `manifest`, `kubernetes`, `exec` | Comma-separated or repeatable project filter matching `config.project` (`"default"` if omitted) |
+| `--project <names>` | `generate`, `check`, `diff`, `docs`, `secrets`, `manifest`, `kubernetes`, `exec` | Comma-separated or repeatable project filter matching `config.project` (`"default"` if omitted) |
 | `--allow-plaintext-secrets` | `generate`, `manifest`, `kubernetes`, `exec` | Permit `secret: true` fields in generated or delivered output |
+| `--secrets-json <path\|->` | `generate`, `manifest`, `kubernetes`, `exec`, `secrets` | Load secret key/value pairs in memory from a JSON file or stdin (`-`) |
+| `--secrets-yaml <path\|->` | `generate`, `manifest`, `kubernetes`, `exec`, `secrets` | Load secret key/value pairs in memory from a YAML file or stdin (`-`) |
 | `--dry-run` | `generate`, `init` | Preview outputs without writing files |
+| `--disk` | `diff` | Compare rendered outputs against files on disk (supports `--rebase`, `--flat`, `--no-env-comments`) |
+| `--verify` | `secrets` | Verify required `sourceEnv` secrets are set and non-empty |
+| `--watch` | `generate` | Watch `*.env.ts` files and regenerate on changes |
+| `--format <type>` | `docs` | Output format: `md` (default), `env-example`, or `json-schema` |
+| `-v`, `--version` | Top-level | Print CLI version and exit |
 | `--rebase <path>` | `generate` | Write outputs under `<path>/.envs` instead of `--cwd` |
 | `--flat` | `generate` | Write all files directly under `<path>` with no subdirectories (requires `--rebase`) |
 | `--only <type>` | `kubernetes` | Filter generated K8s resources: `all` (default), `configmap`, or `secret` |
@@ -282,18 +291,18 @@ Run `genenvs help` (or `genenvs --help`) for inline usage. Options with values a
 ### Schemas & Env Vars
 
 - `type`, `ArkErrors` — Re-exported from `arktype`.
-- `envVar(name, defaultValue)` — Returns a lazy getter reading `process.env[name]` coerced to `typeof defaultValue` (`string | number | boolean`).
-- `getEnvVar(name, defaultValue)` — Reads and coerces `process.env[name]` immediately.
+- `envVar(name, defaultValue)` — Returns a lazy getter reading `process.env[name]` coerced to `typeof defaultValue` (`string | number | boolean`). Throws on malformed numeric or boolean `process.env` values when set.
+- `getEnvVar(name, defaultValue)` — Reads and coerces `process.env[name]` immediately. Throws on malformed numeric or boolean `process.env` values when set.
 - `secretEnv(name, description?)` — Shorthand for `type("string").configure({ secret: true, sourceEnv: name, description }).default(secretEnvVar(name))`.
 - `secretEnvVar(name)` — Returns a lazy getter for a required secret env var (redacted when unset; throws on `secrets: "include"` if missing or empty).
 
 ### Build, Render & Write
 
 - `makeEnv(schema, base, ...overrides)` — Deep-merges partial overrides and validates the result against an ArkType schema (`$schema` attached).
-- `makeConfig(env, ...exports)` — Binds export targets (deduplicating `file` + `files`) and returns `{ env, paths, setEnv }`.
-- `renderEnv(config, options)` — Renders all configured files in memory without touching disk and returns `readonly RenderedEnvFile[]` (`{ path, content, project, format, variables? }`, where each variable has `{ name, value, secret, sourceEnv? }`). `secrets` defaults to `"error"` (pass `"redact"` or `"include"`).
-- `generateEnv(dryRun, envName, config, fileIndent, modulePath, outputRoot, writer?, noEnvComments?, projects?, flat?, allowPlaintextSecrets?): Promise<void>` — Writes generated files for a `config` object with path validation, temp-file staging, and rollback on failure.
-- `generateEnvByName(dryRun, envName, outputRoot, noEnvComments, projects?, flat?, allowPlaintextSecrets?): Promise<void>` — Loads `./<envName>.env.ts` from `process.cwd()` and calls `generateEnv(...)`.
+- `makeConfig(env, ...exports)` — Binds export targets (deduplicating `file` + `files`) and returns `{ env, paths, withEnv, setEnv }` (`withEnv` returns a new config without mutating the base; `setEnv` is deprecated).
+- `renderEnv(config, options)` — Renders all configured files in memory without touching disk and returns `readonly RenderedEnvFile[]` (`{ path, content, project, format, variables? }`, where each variable has `{ name, value, secret, sourceEnv?, description? }`). `secrets` defaults to `"error"` (pass `"redact"` or `"include"`).
+- `generateEnv(config, options): Promise<void>` — Writes generated files for a `config` object with path validation, temp-file staging, and rollback on failure (legacy positional overload is deprecated).
+- `generateEnvByName(options): Promise<void>` — Loads `./<envName>.env.ts` from `options.cwd ?? process.cwd()` and calls `generateEnv(...)` (legacy positional overload is deprecated).
 
 ### `renderEnv` Example
 
@@ -348,6 +357,7 @@ api env /virtual/output/api/.env
 
 ```bash
 bun run release:check
+bun run build:binary   # compiles a standalone ./dist/genenvs executable
 ```
 
 Runs frozen lockfile install, `tsc --noEmit`, Biome lint/format, `bun test`, bundle + `.d.ts` build, and packed-tarball smoke + consumer typecheck verification.

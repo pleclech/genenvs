@@ -512,4 +512,33 @@ describe("ENV Serialization", () => {
     ).rejects.toThrow(/duplicate ENV key.*NESTED_A_B/i);
     expect(await Bun.file(target).exists()).toBe(false);
   });
+
+  test("preserves descriptions for keys containing underscores", async () => {
+    const Schema = type({
+      api_key: type("string").describe("Top-level API key"),
+      db: {
+        max_connections: type("number.integer").describe("Pool size"),
+      },
+    });
+    const env = makeEnv(Schema, {
+      api_key: "public-label",
+      db: { max_connections: 16 },
+    });
+    const config = makeConfig(env, {
+      file: "underscores.env",
+      dirs: ["."],
+      keys: [".api_key", ".db.max_connections"],
+    });
+
+    await generateEnv(config, {
+      dryRun: true,
+      envName: "underscores",
+      outputRoot: tempDir,
+      writer,
+    });
+
+    const output = writer.toString();
+    expect(output).toContain('# Top-level API key\nAPI_KEY="public-label"');
+    expect(output).toContain("# Pool size\nDB_MAX_CONNECTIONS=16");
+  });
 });

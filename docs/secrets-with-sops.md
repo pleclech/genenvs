@@ -85,6 +85,8 @@ Everyday checks, CI linting, and diffs work **without** access to `~/.config/sop
 cd envs
 bunx genenvs check --cwd .
 bunx genenvs diff stage prod --cwd .
+bunx genenvs diff prod --disk --cwd .
+bunx genenvs docs prod --format env-example --cwd .
 ```
 
 Example `genenvs check` output:

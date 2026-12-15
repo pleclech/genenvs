@@ -22,7 +22,14 @@ export type Prettify<T> = {
  * @template T - The type to make partially optional
  */
 export type DeepPartial<T> = {
-  [P in keyof T]?: T[P] extends object ? DeepPartial<T[P]> : T[P];
+  [P in keyof T]?: T[P] extends
+    | Date
+    | readonly unknown[]
+    | ((...args: never[]) => unknown)
+    ? T[P]
+    : T[P] extends object
+      ? DeepPartial<T[P]>
+      : T[P];
 };
 
 /**
@@ -30,7 +37,14 @@ export type DeepPartial<T> = {
  * @template T - The type to make partially optional and readonly
  */
 export type DeepPartialReadonly<T> = Readonly<{
-  [P in keyof T]?: T[P] extends object ? DeepPartial<T[P]> : T[P];
+  [P in keyof T]?: T[P] extends
+    | Date
+    | readonly unknown[]
+    | ((...args: never[]) => unknown)
+    ? T[P]
+    : T[P] extends object
+      ? DeepPartial<T[P]>
+      : T[P];
 }>;
 
 // Get all valid paths from an object type
@@ -39,7 +53,7 @@ export type PathsToStringProps<
   K extends keyof T = keyof T,
 > = K extends keyof T
   ? T[K] extends object
-    ? T[K] extends unknown[]
+    ? T[K] extends unknown[] | Date
       ? K
       : K | `${K & string}.${PathsToStringProps<T[K], keyof T[K] & string>}`
     : K
@@ -89,6 +103,11 @@ export type ExportEnvSchema = Record<string, unknown> & {
   $schema: {
     json?: SchemaNode;
     configure?: () => { json: SchemaNode };
+    toJsonSchema?: (options?: {
+      fallback?: (ctx: {
+        base: Record<string, unknown>;
+      }) => Record<string, unknown>;
+    }) => Record<string, unknown>;
   };
 };
 
@@ -101,7 +120,9 @@ export type ExportEnv<T extends ExportEnvSchema> = {
   env: T;
   /** List of export configurations */
   paths: Prettify<ExportConfig<DotPaths<T>>>[];
-  /** Method to update the environment object */
+  /** Returns a new ExportEnv bound to the provided environment object */
+  withEnv: (env: T) => Prettify<ExportEnv<T>>;
+  /** @deprecated Use withEnv(env) instead to avoid mutating shared baseConfig instances */
   setEnv: (env: T) => void;
 };
 
@@ -115,6 +136,7 @@ export type RenderedEnvFile = Readonly<{
   content: string;
   project: string;
   format: RenderedEnvFormat;
+  hasSecrets?: boolean;
   variables?: readonly RenderedEnvVariable[];
 }>;
 
@@ -127,6 +149,7 @@ export type RenderedEnvVariable = Readonly<{
   value: string;
   secret: boolean;
   sourceEnv?: string;
+  description?: string;
 }>;
 
 /** Controls how fields marked as secrets may appear in rendered output. */
@@ -149,6 +172,30 @@ export type RenderEnvOptions = Readonly<{
   flat?: boolean;
   /** How selected fields marked with `secret: true` are rendered. */
   secrets?: SecretRenderPolicy;
+}>;
+
+export type GenerateEnvOptions = Readonly<{
+  envName: string;
+  outputRoot: string;
+  dryRun?: boolean;
+  fileIndent?: string;
+  sourceModulePath?: string;
+  writer?: Writer;
+  noEnvComments?: boolean;
+  projects?: readonly string[];
+  flat?: boolean;
+  allowPlaintextSecrets?: boolean;
+}>;
+
+export type GenerateEnvByNameOptions = Readonly<{
+  envName: string;
+  outputRoot: string;
+  cwd?: string;
+  dryRun?: boolean;
+  noEnvComments?: boolean;
+  projects?: readonly string[];
+  flat?: boolean;
+  allowPlaintextSecrets?: boolean;
 }>;
 
 export type SchemaValidator<T extends Record<string, unknown>> = (

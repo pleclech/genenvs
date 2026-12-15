@@ -73,7 +73,7 @@ export const config = makeConfig(baseEnv, {
 // Only specify what's different from the base configuration.
 
 import { makeEnv } from "@atoc/genenvs";
-import { baseEnv, AppSchema, config } from "./base.env";
+import { baseEnv, AppSchema, config as baseConfig } from "./base.env";
 
 // Create local environment by extending base with overrides
 // Only the overridden values need to be specified
@@ -86,10 +86,9 @@ export const localEnv = makeEnv(AppSchema, baseEnv, {
   // Note: host and name inherit from base.env.ts defaults
 });
 
-// Update the config to use local environment
+// Create an immutable config bound to localEnv
 // This makes 'genenvs generate local' work with these settings
-config.setEnv(localEnv);
-export { config };
+export const config = baseConfig.withEnv(localEnv);
 `;
 
   const prodEnvTemplate = `// Production environment configuration
@@ -97,7 +96,7 @@ export { config };
 // Never commit sensitive values - use environment variables instead.
 
 import { envVar, makeEnv } from "@atoc/genenvs";
-import { baseEnv, AppSchema, config } from "./base.env";
+import { baseEnv, AppSchema, config as baseConfig } from "./base.env";
 
 // Production environment with secure, production-ready settings
 export const prodEnv = makeEnv(AppSchema, baseEnv, {
@@ -111,8 +110,7 @@ export const prodEnv = makeEnv(AppSchema, baseEnv, {
 });
 
 // Apply production config
-config.setEnv(prodEnv);
-export { config };
+export const config = baseConfig.withEnv(prodEnv);
 `;
 
   const readmeTemplate = `# Genenvs Environment Examples

@@ -69,7 +69,11 @@ function serializeTomlNumber(value: number): string {
   return String(value);
 }
 
-function serializeTomlValue(value: unknown, path: string[]): string {
+function serializeTomlValue(
+  value: unknown,
+  path: string[],
+  seen: Set<object> = new Set(),
+): string {
   if (value === null || value === undefined) {
     return unsupportedTomlValue(path, value);
   }
@@ -84,34 +88,61 @@ function serializeTomlValue(value: unknown, path: string[]): string {
     }
     return quoteTomlString(value.toISOString());
   }
-  if (Array.isArray(value)) return serializeTomlArray(value, path);
+  if (Array.isArray(value)) return serializeTomlArray(value, path, seen);
   if (typeof value === "object") {
     const prototype = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null) {
       return unsupportedTomlValue(path, value);
     }
-    return serializeTomlInlineObject(value as Record<string, unknown>, path);
+    return serializeTomlInlineObject(
+      value as Record<string, unknown>,
+      path,
+      seen,
+    );
   }
   return unsupportedTomlValue(path, value);
 }
 
-function serializeTomlArray(array: unknown[], path: string[]): string {
-  return `[${array
-    .map((value, index) => serializeTomlValue(value, [...path, String(index)]))
-    .join(", ")}]`;
+function serializeTomlArray(
+  array: unknown[],
+  path: string[],
+  seen: Set<object> = new Set(),
+): string {
+  if (seen.has(array)) {
+    throw new Error("circular reference in TOML value");
+  }
+  seen.add(array);
+  try {
+    return `[${array
+      .map((value, index) =>
+        serializeTomlValue(value, [...path, String(index)], seen),
+      )
+      .join(", ")}]`;
+  } finally {
+    seen.delete(array);
+  }
 }
 
 function serializeTomlInlineObject(
   obj: Record<string, unknown>,
   path: string[],
+  seen: Set<object> = new Set(),
 ): string {
-  const entries = Object.entries(obj)
-    .map(
-      ([key, value]) =>
-        `${formatTomlKey(key)} = ${serializeTomlValue(value, [...path, key])}`,
-    )
-    .join(", ");
-  return `{ ${entries} }`;
+  if (seen.has(obj)) {
+    throw new Error("circular reference in TOML value");
+  }
+  seen.add(obj);
+  try {
+    const entries = Object.entries(obj)
+      .map(
+        ([key, value]) =>
+          `${formatTomlKey(key)} = ${serializeTomlValue(value, [...path, key], seen)}`,
+      )
+      .join(", ");
+    return `{ ${entries} }`;
+  } finally {
+    seen.delete(obj);
+  }
 }
 
 function isTomlTable(value: unknown): value is Record<string, unknown> {
@@ -126,6 +157,7 @@ function buildTomlStructure(
   descriptions?: Record<string, TomlMeta>,
 ): Map<string, TomlSection> {
   const sections = new Map<string, TomlSection>();
+  const seen = new Set<object>();
 
   function getSection(path: string[]): TomlSection {
     const sectionKey = path.map(formatTomlKey).join(".");
@@ -138,23 +170,34 @@ function buildTomlStructure(
   }
 
   function addTable(table: Record<string, unknown>, path: string[]) {
-    const section = getSection(path);
+    if (seen.has(table)) {
+      throw new Error("circular reference in TOML value");
+    }
+    seen.add(table);
+    try {
+      const section = getSection(path);
 
-    for (const [key, value] of Object.entries(table)) {
-      const valuePath = [...path, key];
-      if (isTomlTable(value)) {
-        addTable(value, valuePath);
-        continue;
+      for (const [key, value] of Object.entries(table)) {
+        const valuePath = [...path, key];
+        if (isTomlTable(value)) {
+          addTable(value, valuePath);
+          continue;
+        }
+
+        const { description } = descriptions?.[valuePath.join(".")] ?? {};
+        const comment = description
+          ? `${formatTomlComment(description)}\n`
+          : "";
+        section.lines.push(
+          `${comment}${formatTomlKey(key)} = ${serializeTomlValue(
+            value,
+            valuePath,
+            seen,
+          )}`,
+        );
       }
-
-      const { description } = descriptions?.[valuePath.join(".")] ?? {};
-      const comment = description ? `${formatTomlComment(description)}\n` : "";
-      section.lines.push(
-        `${comment}${formatTomlKey(key)} = ${serializeTomlValue(
-          value,
-          valuePath,
-        )}`,
-      );
+    } finally {
+      seen.delete(table);
     }
   }
 

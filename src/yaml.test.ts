@@ -155,4 +155,42 @@ describe("YAML Serialization", () => {
       yaml: { maxCompactItems: 2 },
     });
   });
+
+  test("rejects invalid Date and circular references", async () => {
+    const InvalidDateSchema = type({ when: "unknown" });
+    const invalidEnv = makeEnv(InvalidDateSchema, {
+      when: new Date("invalid-date"),
+    });
+    const invalidConfig = makeConfig(invalidEnv, {
+      file: "invalid-date.yaml",
+      dirs: ["."],
+      keys: [".when"],
+    });
+    await expect(
+      generateEnv(invalidConfig, {
+        dryRun: true,
+        envName: "invalid-date",
+        outputRoot: tempDir,
+        writer,
+      }),
+    ).rejects.toThrow(/invalid Date/i);
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const CyclicSchema = type({ obj: "unknown" });
+    const cyclicEnv = makeEnv(CyclicSchema, { obj: cyclic });
+    const cyclicConfig = makeConfig(cyclicEnv, {
+      file: "cyclic.yaml",
+      dirs: ["."],
+      keys: [".obj"],
+    });
+    await expect(
+      generateEnv(cyclicConfig, {
+        dryRun: true,
+        envName: "cyclic",
+        outputRoot: tempDir,
+        writer,
+      }),
+    ).rejects.toThrow(/circular reference in YAML value/i);
+  });
 });

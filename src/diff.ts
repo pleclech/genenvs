@@ -160,15 +160,28 @@ export function printUnifiedHunkDiff(
   rightContent: string,
   context = 3,
 ): void {
-  const ops = computeDiffOps(
-    splitLinesForDiff(leftContent),
-    splitLinesForDiff(rightContent),
-  );
+  const leftLines = splitLinesForDiff(leftContent);
+  const rightLines = splitLinesForDiff(rightContent);
+  const ops = computeDiffOps(leftLines, rightLines);
   const changedIndices: number[] = [];
   for (let idx = 0; idx < ops.length; idx++) {
     if (ops[idx].kind !== "equal") changedIndices.push(idx);
   }
-  if (changedIndices.length === 0) return;
+  if (changedIndices.length === 0) {
+    if (leftContent !== rightContent && leftLines.length > 0) {
+      const lastIdx = leftLines.length - 1;
+      console.log(`@@ -${lastIdx + 1},1 +${lastIdx + 1},1 @@`);
+      console.log(`-${leftLines[lastIdx]}`);
+      if (!leftContent.endsWith("\n")) {
+        console.log("\\ No newline at end of file");
+      }
+      console.log(`+${rightLines[lastIdx]}`);
+      if (!rightContent.endsWith("\n")) {
+        console.log("\\ No newline at end of file");
+      }
+    }
+    return;
+  }
 
   const ranges: Array<{ start: number; end: number }> = [];
   for (const idx of changedIndices) {

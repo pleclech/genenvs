@@ -1,16 +1,28 @@
-import { stat } from "node:fs/promises";
+import { watch } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { Glob } from "bun";
 import { printDiffContent, printUnifiedHunkDiff } from "./diff";
+import { escapeCommentControlCharacters, quoteEnvString } from "./env";
 import { runInit } from "./init";
 import { generateEnv, renderEnv, validateDestinationPath } from "./render";
+import { getSchemaDescriptions } from "./schema";
+import { getSecretValue, isMissingSecret, setSecretOverrides } from "./secrets";
 import type {
   ExportEnv,
   ExportEnvSchema,
+  GenerateEnvByNameOptions,
   RenderedEnvVariable,
   SecretRenderPolicy,
 } from "./types";
 import { serializeYamlObject } from "./yaml";
+
+export const VERSION = "2.2.0";
+
+const INITIAL_SCRIPT_PATH =
+  process.argv[1] && !process.argv[1].startsWith("/$bunfs/")
+    ? path.resolve(process.argv[1])
+    : undefined;
 
 const loadedEnvironmentConfigs = new Map<string, ExportEnv<ExportEnvSchema>>();
 
@@ -25,6 +37,30 @@ function validateEnvironmentName(envName: string): void {
   ) {
     throw new Error(`invalid environment name: ${envName}`);
   }
+}
+
+function snapshotEnvironmentConfig(
+  source: ExportEnv<ExportEnvSchema>,
+): ExportEnv<ExportEnvSchema> {
+  const clonedPaths = source.paths.map((config) => ({
+    ...config,
+    dirs: [...config.dirs],
+    keys: [...config.keys],
+  }));
+  const snapshot: ExportEnv<ExportEnvSchema> = {
+    env: source.env,
+    paths: clonedPaths,
+    withEnv(nextEnv: ExportEnvSchema) {
+      return snapshotEnvironmentConfig({
+        ...snapshot,
+        env: nextEnv,
+      });
+    },
+    setEnv(env: ExportEnvSchema) {
+      snapshot.env = env;
+    },
+  };
+  return snapshot;
 }
 
 async function loadEnvironmentConfig(
@@ -46,17 +82,7 @@ async function loadEnvironmentConfig(
       throw new Error(`No config found for ${envName}`);
     }
 
-    const snapshot = {
-      env: importedConfig.env,
-      paths: importedConfig.paths.map((config) => ({
-        ...config,
-        dirs: [...config.dirs],
-        keys: [...config.keys],
-      })),
-      setEnv(env: ExportEnvSchema) {
-        snapshot.env = env;
-      },
-    } satisfies ExportEnv<ExportEnvSchema>;
+    const snapshot = snapshotEnvironmentConfig(importedConfig);
     loadedEnvironmentConfigs.set(modPath, snapshot);
     envConfig = snapshot;
   }
@@ -65,32 +91,61 @@ async function loadEnvironmentConfig(
 }
 
 export async function generateEnvByName(
+  options: GenerateEnvByNameOptions,
+): Promise<void>;
+/**
+ * @deprecated Pass an options object (`generateEnvByName(options)`) instead.
+ */
+export async function generateEnvByName(
   dryRun: boolean,
   envName: string,
   baseDir: string,
   noEnvComments: boolean,
   projects?: string[],
-  flat = false,
-  allowPlaintextSecrets = false,
-) {
-  const { config, modulePath } = await loadEnvironmentConfig(envName);
-
-  return await generateEnv(
-    dryRun,
-    envName,
-    config,
-    "  ",
-    modulePath,
-    baseDir,
-    undefined,
-    noEnvComments,
-    projects,
-    flat,
-    allowPlaintextSecrets,
+  flat?: boolean,
+  allowPlaintextSecrets?: boolean,
+): Promise<void>;
+export async function generateEnvByName(
+  dryRunOrOptions: boolean | GenerateEnvByNameOptions,
+  maybeEnvName?: string,
+  maybeBaseDir?: string,
+  maybeNoEnvComments = false,
+  maybeProjects?: string[],
+  maybeFlat = false,
+  maybeAllowPlaintextSecrets = false,
+): Promise<void> {
+  const options: GenerateEnvByNameOptions =
+    typeof dryRunOrOptions === "object" && dryRunOrOptions !== null
+      ? dryRunOrOptions
+      : {
+          dryRun: dryRunOrOptions,
+          envName: maybeEnvName as string,
+          outputRoot: maybeBaseDir as string,
+          noEnvComments: maybeNoEnvComments,
+          projects: maybeProjects,
+          flat: maybeFlat,
+          allowPlaintextSecrets: maybeAllowPlaintextSecrets,
+        };
+  const { config, modulePath } = await loadEnvironmentConfig(
+    options.envName,
+    options.cwd,
   );
+
+  return await generateEnv(config, {
+    dryRun: options.dryRun,
+    envName: options.envName,
+    fileIndent: "  ",
+    sourceModulePath: modulePath,
+    outputRoot: options.outputRoot,
+    noEnvComments: options.noEnvComments,
+    projects: options.projects,
+    flat: options.flat,
+    allowPlaintextSecrets: options.allowPlaintextSecrets,
+  });
 }
 
 type KubernetesResourceFilter = "all" | "configmap" | "secret";
+type DocsFormat = "md" | "env-example" | "json-schema";
 
 const KUBERNETES_NAMESPACE_PATTERN = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const VALUE_OPTIONS = new Set([
@@ -99,11 +154,17 @@ const VALUE_OPTIONS = new Set([
   "--rebase",
   "--only",
   "--namespace",
+  "--format",
+  "--secrets-json",
+  "--secrets-yaml",
 ]);
 
 type CliOptions = {
   allowPlaintextSecrets: boolean;
   dryRun: boolean;
+  disk: boolean;
+  verify: boolean;
+  watch: boolean;
   cwd: string;
   noEnvComments: boolean;
   projects?: string[];
@@ -111,6 +172,9 @@ type CliOptions = {
   flat: boolean;
   only?: KubernetesResourceFilter;
   namespace?: string;
+  format?: DocsFormat;
+  secretsJson?: string;
+  secretsYaml?: string;
 };
 
 type CliCommand =
@@ -121,8 +185,21 @@ type CliCommand =
       args: string[];
     }
   | { name: "help"; description: string; options: CliOptions; args: string[] }
+  | {
+      name: "version";
+      description: string;
+      options: CliOptions;
+      args: string[];
+    }
   | { name: "check"; description: string; options: CliOptions; args: string[] }
   | { name: "diff"; description: string; options: CliOptions; args: string[] }
+  | { name: "docs"; description: string; options: CliOptions; args: string[] }
+  | {
+      name: "secrets";
+      description: string;
+      options: CliOptions;
+      args: string[];
+    }
   | {
       name: "manifest";
       description: string;
@@ -411,7 +488,686 @@ async function executeWithEnvironment(
     stdout: "inherit",
     stderr: "inherit",
   });
-  return await child.exited;
+  setSecretOverrides(null);
+  const forwardSignal = (signal: NodeJS.Signals) => {
+    try {
+      child.kill(signal);
+    } catch {
+      // Child already exited
+    }
+  };
+  const onSigint = () => forwardSignal("SIGINT");
+  const onSigterm = () => forwardSignal("SIGTERM");
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+  try {
+    return await child.exited;
+  } finally {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+  }
+}
+
+function stripGeneratedTimestampHeader(content: string): string {
+  return content.replace(
+    /^(?:# |\/\/ )file generated on: [^\n]+ - do not edit all modification will be lost !\r?\n/,
+    "",
+  );
+}
+
+function hasClosingQuote(segment: string, quoteChar: string): boolean {
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (quoteChar !== "'" && ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === quoteChar) return true;
+  }
+  return false;
+}
+
+function redactEnvDiskSecrets(
+  content: string,
+  secretVarNames: ReadonlySet<string>,
+): string {
+  if (secretVarNames.size === 0) return content;
+
+  const lines = content.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const output: string[] = [];
+  let multilineQuote: string | null = null;
+
+  for (const rawLine of lines) {
+    const lineEnding = rawLine.endsWith("\r\n")
+      ? "\r\n"
+      : rawLine.endsWith("\n")
+        ? "\n"
+        : "";
+    const lineBody = rawLine.slice(0, rawLine.length - lineEnding.length);
+
+    if (multilineQuote !== null) {
+      if (hasClosingQuote(lineBody, multilineQuote)) {
+        multilineQuote = null;
+      }
+      continue;
+    }
+
+    const match = lineBody.match(
+      /^([ \t]*(?:export[ \t]+)?)([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$/,
+    );
+    if (match && secretVarNames.has(match[2])) {
+      const prefix = match[1];
+      const name = match[2];
+      const rhs = match[3].trimStart();
+      output.push(`${prefix}${name}="[REDACTED]"${lineEnding}`);
+      if (rhs.startsWith('"') || rhs.startsWith("'") || rhs.startsWith("`")) {
+        const quoteChar = rhs[0];
+        if (!hasClosingQuote(rhs.slice(1), quoteChar)) {
+          multilineQuote = quoteChar;
+        }
+      }
+      continue;
+    }
+
+    output.push(rawLine);
+  }
+
+  return output.join("");
+}
+
+async function diffEnvironmentAgainstDisk(
+  envName: string,
+  baseDir: string,
+  outputRoot: string,
+  projects?: readonly string[],
+  noEnvComments = false,
+  flat = false,
+): Promise<boolean> {
+  const loaded = await loadEnvironmentForCli(envName, baseDir);
+
+  let renderedFiles: ReturnType<typeof renderEnv>;
+  try {
+    renderedFiles = renderEnv(loaded.config, {
+      fileIndent: "  ",
+      flat,
+      generatedAt: new Date(0),
+      noEnvComments,
+      outputRoot,
+      projects,
+      secrets: "redact",
+      sourceModulePath: loaded.modulePath,
+    });
+  } catch (error) {
+    throw new Error(
+      `${envName}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const sortedArtifacts = [...renderedFiles]
+    .map((artifact) => ({
+      ...artifact,
+      relPath: path
+        .relative(outputRoot, artifact.path)
+        .split(path.sep)
+        .join("/"),
+    }))
+    .sort((left, right) => left.relPath.localeCompare(right.relPath));
+
+  const preparedDiffs: Array<{
+    relPath: string;
+    diskContent: string | undefined;
+    renderedContent: string;
+  }> = [];
+
+  for (const artifact of sortedArtifacts) {
+    await validateDestinationPath(outputRoot, artifact.path);
+
+    let rawDiskContent: string | undefined;
+    try {
+      rawDiskContent = await readFile(artifact.path, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+
+    if (artifact.hasSecrets && rawDiskContent !== undefined) {
+      if (artifact.format === "env") {
+        const secretVarNames = new Set(
+          (artifact.variables ?? [])
+            .filter((variable) => variable.secret)
+            .map((variable) => variable.name),
+        );
+        rawDiskContent = redactEnvDiskSecrets(rawDiskContent, secretVarNames);
+      } else {
+        throw new Error(
+          `${envName}: cannot diff secret-bearing ${artifact.format} file <${artifact.relPath}> against disk without risking secret exposure`,
+        );
+      }
+    }
+
+    const diskContent =
+      rawDiskContent === undefined
+        ? undefined
+        : stripGeneratedTimestampHeader(rawDiskContent);
+    const renderedContent = stripGeneratedTimestampHeader(artifact.content);
+    if (diskContent === renderedContent) continue;
+
+    preparedDiffs.push({
+      relPath: artifact.relPath,
+      diskContent,
+      renderedContent,
+    });
+  }
+
+  for (const diff of preparedDiffs) {
+    console.log(
+      `--- ${diff.diskContent === undefined ? "/dev/null" : `disk:${diff.relPath}`}`,
+    );
+    console.log(`+++ ${envName}:${diff.relPath}`);
+    if (diff.diskContent !== undefined) {
+      printUnifiedHunkDiff(diff.diskContent, diff.renderedContent);
+    } else {
+      printDiffContent("+", diff.renderedContent);
+    }
+  }
+
+  return preparedDiffs.length > 0;
+}
+
+function escapeMarkdownCell(value: string): string {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/\|/g, "\\|")
+    .replace(/\r?\n/g, " ");
+}
+
+function sanitizeJsonSchemaNode(
+  node: unknown,
+  descriptions: Readonly<
+    Record<string, { description: string; secret: boolean; sourceEnv?: string }>
+  >,
+  currentPath: string,
+  inSecret: boolean,
+): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) =>
+      sanitizeJsonSchemaNode(item, descriptions, currentPath, inSecret),
+    );
+  }
+  if (!node || typeof node !== "object") {
+    return node;
+  }
+
+  const record = node as Record<string, unknown>;
+  const meta = currentPath ? descriptions[currentPath] : undefined;
+  const isSecret =
+    inSecret || meta?.secret === true || isMissingSecret(record.default);
+  const out: Record<string, unknown> = {};
+
+  for (const [key, value] of Object.entries(record)) {
+    if ((key === "default" || key === "examples") && isSecret) {
+      continue;
+    }
+    if (
+      (key === "$defs" || key === "definitions") &&
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value)
+    ) {
+      const nextDefs: Record<string, unknown> = {};
+      for (const [defKey, defSchema] of Object.entries(
+        value as Record<string, unknown>,
+      )) {
+        nextDefs[defKey] = sanitizeJsonSchemaNode(
+          defSchema,
+          descriptions,
+          "",
+          isSecret,
+        );
+      }
+      out[key] = nextDefs;
+      continue;
+    }
+    if (
+      key === "properties" &&
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value)
+    ) {
+      const nextProps: Record<string, unknown> = {};
+      for (const [propKey, propSchema] of Object.entries(
+        value as Record<string, unknown>,
+      )) {
+        const nextPath = currentPath ? `${currentPath}.${propKey}` : propKey;
+        nextProps[propKey] = sanitizeJsonSchemaNode(
+          propSchema,
+          descriptions,
+          nextPath,
+          isSecret,
+        );
+      }
+      out.properties = nextProps;
+      continue;
+    }
+    if (
+      key === "items" ||
+      key === "additionalProperties" ||
+      key === "anyOf" ||
+      key === "oneOf" ||
+      key === "allOf" ||
+      key === "prefixItems"
+    ) {
+      out[key] = sanitizeJsonSchemaNode(
+        value,
+        descriptions,
+        currentPath,
+        isSecret,
+      );
+      continue;
+    }
+    out[key] = value;
+  }
+
+  if (isSecret) {
+    out.writeOnly = true;
+    if (meta?.sourceEnv) {
+      out["x-source-env"] = meta.sourceEnv;
+    }
+  }
+
+  return out;
+}
+
+async function printEnvironmentDocs(
+  envName: string,
+  baseDir: string,
+  projects?: readonly string[],
+  format: DocsFormat = "md",
+): Promise<void> {
+  if (format === "json-schema") {
+    const loaded = await loadEnvironmentForCli(envName, baseDir);
+    if (typeof loaded.config.env.$schema.toJsonSchema !== "function") {
+      throw new Error(`${envName}: schema does not support JSON Schema export`);
+    }
+    const descriptions = getSchemaDescriptions(loaded.config.env.$schema);
+    const rawSchema = loaded.config.env.$schema.toJsonSchema({
+      fallback: (ctx) => ctx.base,
+    });
+    const sanitized = sanitizeJsonSchemaNode(
+      rawSchema,
+      descriptions,
+      "",
+      false,
+    );
+    console.log(JSON.stringify(sanitized, null, 2));
+    return;
+  }
+
+  const variablesByProject = await renderEnvironmentVariables(
+    envName,
+    baseDir,
+    projects,
+    "redact",
+  );
+  const sortedProjects = Array.from(variablesByProject.entries()).sort(
+    ([left], [right]) => left.localeCompare(right),
+  );
+
+  if (format === "env-example") {
+    const lines: string[] = [];
+    const multiProject = sortedProjects.length > 1;
+    for (const [
+      projectIndex,
+      [project, variables],
+    ] of sortedProjects.entries()) {
+      if (multiProject) {
+        if (projectIndex > 0) lines.push("");
+        lines.push(`# [${project}]`);
+      }
+      const sortedVariables = Array.from(variables.values()).sort(
+        (left, right) => left.name.localeCompare(right.name),
+      );
+      for (const variable of sortedVariables) {
+        if (variable.description) {
+          for (const descLine of variable.description.split(
+            /\r\n|[\n\r\u2028\u2029]/,
+          )) {
+            lines.push(`# ${escapeCommentControlCharacters(descLine)}`);
+          }
+        }
+        if (variable.secret) {
+          lines.push(
+            variable.sourceEnv
+              ? `# Secret (source: ${variable.sourceEnv})`
+              : "# Secret",
+          );
+          lines.push(`${variable.name}=`);
+        } else {
+          const formattedValue = /[\r\n\s#$"'`\\]/.test(variable.value)
+            ? quoteEnvString(variable.value)
+            : variable.value;
+          lines.push(`${variable.name}=${formattedValue}`);
+        }
+      }
+    }
+    console.log(lines.join("\n"));
+    return;
+  }
+
+  console.log(
+    "| Project | Variable | Default / Example | Secret | Source Env | Description |",
+  );
+  console.log("| --- | --- | --- | --- | --- | --- |");
+  for (const [project, variables] of sortedProjects) {
+    const sortedVariables = Array.from(variables.values()).sort((left, right) =>
+      left.name.localeCompare(right.name),
+    );
+    for (const variable of sortedVariables) {
+      const valueCell = variable.secret
+        ? "[REDACTED]"
+        : escapeMarkdownCell(variable.value);
+      console.log(
+        `| ${escapeMarkdownCell(project)} | \`${escapeMarkdownCell(variable.name)}\` | ${valueCell} | ${variable.secret ? "yes" : "no"} | ${variable.sourceEnv ? escapeMarkdownCell(variable.sourceEnv) : ""} | ${variable.description ? escapeMarkdownCell(variable.description) : ""} |`,
+      );
+    }
+  }
+}
+
+async function loadSecretsInput(
+  kind: "json" | "yaml",
+  source: string,
+): Promise<Map<string, string>> {
+  let rawText: string;
+  if (source === "-") {
+    rawText = await new Response(Bun.stdin.stream()).text();
+  } else {
+    rawText = await readFile(path.resolve(source), "utf8");
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = kind === "json" ? JSON.parse(rawText) : Bun.YAML.parse(rawText);
+  } catch {
+    throw new Error(`failed to parse ${kind.toUpperCase()} secrets input`);
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `${kind.toUpperCase()} secrets input must be a key/value object`,
+    );
+  }
+
+  const secrets = new Map<string, string>();
+  for (const [key, value] of Object.entries(parsed)) {
+    if (["__proto__", "constructor", "prototype"].includes(key)) {
+      throw new Error(`unsafe secret key <${key}>`);
+    }
+    if (
+      typeof value !== "string" &&
+      typeof value !== "number" &&
+      typeof value !== "boolean"
+    ) {
+      throw new Error(
+        `secret key <${key}> must be a scalar string, number, or boolean`,
+      );
+    }
+    secrets.set(key, String(value));
+  }
+  return secrets;
+}
+
+async function printEnvironmentSecrets(
+  envName: string,
+  baseDir: string,
+  projects: readonly string[] | undefined,
+  verify: boolean,
+): Promise<void> {
+  const loaded = await loadEnvironmentForCli(envName, baseDir);
+  let renderedFiles: ReturnType<typeof renderEnv>;
+  try {
+    renderedFiles = renderEnv(loaded.config, {
+      fileIndent: "  ",
+      generatedAt: new Date(0),
+      noEnvComments: true,
+      outputRoot: baseDir,
+      projects,
+      secrets: "redact",
+      sourceModulePath: loaded.modulePath,
+    });
+  } catch (error) {
+    throw new Error(
+      `${envName}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const inventory = new Map<
+    string,
+    {
+      key: string;
+      sourceEnv?: string;
+      projects: Set<string>;
+      descriptions: Set<string>;
+    }
+  >();
+
+  const recordSecret = (
+    key: string,
+    project: string,
+    sourceEnv?: string,
+    description?: string,
+  ) => {
+    const id = sourceEnv ?? key;
+    const entry = inventory.get(id) ?? {
+      key: id,
+      sourceEnv,
+      projects: new Set<string>(),
+      descriptions: new Set<string>(),
+    };
+    if (sourceEnv && !entry.sourceEnv) entry.sourceEnv = sourceEnv;
+    entry.projects.add(project);
+    if (description) entry.descriptions.add(description);
+    inventory.set(id, entry);
+  };
+
+  for (const artifact of renderedFiles) {
+    if (artifact.format === "env") {
+      for (const variable of artifact.variables ?? []) {
+        if (!variable.secret) continue;
+        recordSecret(
+          variable.name,
+          artifact.project,
+          variable.sourceEnv,
+          variable.description,
+        );
+      }
+    }
+  }
+
+  const descriptions = getSchemaDescriptions(loaded.config.env.$schema);
+  const projectFilter =
+    projects && projects.length > 0 ? new Set(projects) : null;
+  for (const exportEntry of loaded.config.paths) {
+    const project = exportEntry.project ?? "default";
+    if (projectFilter && !projectFilter.has(project)) continue;
+    const fileExt =
+      path.extname(exportEntry.file) || path.basename(exportEntry.file);
+    if (fileExt === ".env") continue;
+
+    for (const rawKey of exportEntry.keys) {
+      const cleanKey = rawKey.replace(/^\.+/, "");
+      for (const [descPath, meta] of Object.entries(descriptions)) {
+        if (!meta.secret) continue;
+        if (
+          descPath === cleanKey ||
+          descPath.startsWith(`${cleanKey}.`) ||
+          cleanKey.startsWith(`${descPath}.`)
+        ) {
+          recordSecret(
+            descPath,
+            project,
+            meta.sourceEnv,
+            meta.description || undefined,
+          );
+        }
+      }
+    }
+  }
+
+  const sorted = Array.from(inventory.values()).sort((a, b) =>
+    a.key.localeCompare(b.key),
+  );
+  if (sorted.length === 0) {
+    console.log(`No secret fields defined for ${envName}`);
+    return;
+  }
+
+  if (!verify) {
+    for (const entry of sorted) {
+      const projectList = Array.from(entry.projects).sort().join(", ");
+      const desc = Array.from(entry.descriptions).join("; ");
+      console.log(
+        `${entry.key}  (projects: ${projectList})${desc ? `  ${desc}` : ""}`,
+      );
+    }
+    return;
+  }
+
+  const missing: string[] = [];
+  for (const entry of sorted) {
+    if (!entry.sourceEnv) {
+      console.log(`- ${entry.key} (inline secret without sourceEnv)`);
+      continue;
+    }
+    const val = getSecretValue(entry.sourceEnv);
+    if (val !== undefined && val !== "") {
+      console.log(`✓ ${entry.sourceEnv}`);
+    } else {
+      console.log(`✗ ${entry.sourceEnv} (missing)`);
+      missing.push(entry.sourceEnv);
+    }
+  }
+
+  if (missing.length > 0) {
+    throw new Error(
+      `${envName}: missing ${missing.length} required secret environment variable(s): ${missing.join(", ")}`,
+    );
+  }
+}
+
+async function watchAndGenerate(
+  rawArgs: readonly string[],
+  baseDir: string,
+): Promise<number> {
+  const childArgs: string[] = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i];
+    if (arg === "--watch") continue;
+    if (arg === "--cwd") {
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--cwd=")) continue;
+    childArgs.push(arg);
+  }
+  const hasExternalScript = Boolean(
+    INITIAL_SCRIPT_PATH &&
+      (INITIAL_SCRIPT_PATH.endsWith(".ts") ||
+        INITIAL_SCRIPT_PATH.endsWith(".js") ||
+        INITIAL_SCRIPT_PATH.endsWith(".mjs") ||
+        INITIAL_SCRIPT_PATH.endsWith(".cjs")),
+  );
+  const cmd = [
+    process.execPath,
+    ...(hasExternalScript && INITIAL_SCRIPT_PATH ? [INITIAL_SCRIPT_PATH] : []),
+    ...childArgs,
+  ];
+
+  let activeChild: ReturnType<typeof Bun.spawn> | null = null;
+
+  const runOnce = async (): Promise<number> => {
+    const child = Bun.spawn(cmd, {
+      cwd: baseDir,
+      env: process.env,
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    activeChild = child;
+    try {
+      return await child.exited;
+    } finally {
+      if (activeChild === child) {
+        activeChild = null;
+      }
+    }
+  };
+
+  const initialExit = await runOnce();
+  if (initialExit !== 0) {
+    return initialExit;
+  }
+
+  return await new Promise<number>((resolve) => {
+    let running = false;
+    let rerunQueued = false;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let closed = false;
+
+    const triggerRun = async () => {
+      if (closed) return;
+      if (running) {
+        rerunQueued = true;
+        return;
+      }
+      running = true;
+      try {
+        await runOnce();
+      } finally {
+        running = false;
+        if (rerunQueued && !closed) {
+          rerunQueued = false;
+          void triggerRun();
+        }
+      }
+    };
+
+    const watcher = watch(baseDir, (_eventType, filename) => {
+      if (typeof filename === "string" && !filename.endsWith(".env.ts")) {
+        return;
+      }
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        void triggerRun();
+      }, 100);
+    });
+
+    console.log(`Watching ${baseDir} for *.env.ts changes...`);
+
+    const shutdown = () => {
+      if (closed) return;
+      closed = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      if (activeChild) {
+        try {
+          activeChild.kill("SIGTERM");
+        } catch {
+          // Child already exited
+        }
+      }
+      watcher.close();
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+      resolve(0);
+    };
+
+    watcher.on("error", (error) => {
+      console.error("Watch error:", error.message);
+      shutdown();
+    });
+
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+  });
 }
 
 async function diffEnvironments(
@@ -567,6 +1323,9 @@ Commands:
   generate <env-name>    Generate environment configuration files
   check                  Validate all environment configurations
   diff <left> <right>    Compare two environments with secrets redacted
+  diff <env-name> --disk Compare an environment against committed files on disk
+  docs <env-name>        Print environment variable documentation (Markdown, .env.example, or JSON Schema)
+  secrets <env-name>     List or verify required secret environment variables
   manifest <env-name>    Print a deterministic JSON manifest (redacted by default)
   kubernetes <env-name>  Print Kubernetes ConfigMap and Secret YAML
   exec <env-name> -- <command...>
@@ -574,11 +1333,19 @@ Commands:
   init                   Initialize example environment files
   list                   List available projects
   help                   Show this help message
+  version                Show version information
 
 Options:
   --dry-run             Show what would be generated without writing files
+  --disk                Compare rendered files against committed files on disk (diff only)
+  --verify              Verify required secrets are set and non-empty (secrets only)
+  --watch               Watch *.env.ts files and regenerate on changes (generate only)
   --allow-plaintext-secrets
                         Permit secret fields in generated or delivered output
+  --secrets-json <path|->
+                        Load secret key/value pairs from a JSON file or stdin (-)
+  --secrets-yaml <path|->
+                        Load secret key/value pairs from a YAML file or stdin (-)
   --cwd <path>          Change the working directory (default: current directory)
   --no-env-comments     Omit generated headers across all formats and comments in .env files
   --project <name>      Project name to filter (comma-separated or repeatable)
@@ -586,12 +1353,25 @@ Options:
   --flat                Generate all files in the root of the output directory (requires --rebase)
   --only <type>         Filter Kubernetes resources: all, configmap, or secret
   --namespace <name>    Set metadata.namespace on generated Kubernetes resources
+  --format <type>       Output format for docs: md (default), env-example, or json-schema
+  -v, --version         Print version and exit
+  -h, --help            Show this help message
 
 Examples:
   genenvs init                          Initialize example environment files
   genenvs generate local                Generate local environment config
+  genenvs generate local --watch        Regenerate automatically when *.env.ts files change
   genenvs check                         Validate every environment
   genenvs diff local prod               Compare local and prod safely
+  genenvs diff prod --disk              Check committed files against prod config
+  genenvs docs prod                     Print Markdown reference table of variables
+  genenvs docs prod --format env-example
+                                         Print a .env.example template with descriptions
+  genenvs docs prod --format json-schema
+                                         Print sanitized JSON Schema for the environment
+  genenvs secrets prod --verify         Check that all required secrets are available
+  sops -d secrets.prod.enc.yaml | genenvs exec prod --secrets-yaml - --allow-plaintext-secrets -- bun run start
+                                         Inject piped YAML secrets without writing files
   genenvs manifest prod                 Print redacted artifacts as JSON
   genenvs manifest prod --allow-plaintext-secrets
                                          Print artifacts with plaintext secrets as JSON
@@ -614,6 +1394,9 @@ function parseCliArgs(args: string[]): CliCommand {
   const options: CliOptions = {
     allowPlaintextSecrets: false,
     dryRun: false,
+    disk: false,
+    verify: false,
+    watch: false,
     cwd: process.cwd(),
     noEnvComments: false,
     projects,
@@ -622,6 +1405,9 @@ function parseCliArgs(args: string[]): CliCommand {
   const command = args[0];
   if (command === "--help" || command === "-h") {
     return { name: "help", description: "Show help", options, args: [] };
+  }
+  if (command === "--version" || command === "-v" || command === "version") {
+    return { name: "version", description: "Show version", options, args: [] };
   }
   const parsedArgs: string[] = [];
 
@@ -658,6 +1444,25 @@ function parseCliArgs(args: string[]): CliCommand {
     switch (flag) {
       case "--dry-run":
         options.dryRun = true;
+        break;
+      case "--disk":
+        options.disk = true;
+        break;
+      case "--verify":
+        options.verify = true;
+        break;
+      case "--watch":
+        options.watch = true;
+        break;
+      case "--secrets-json":
+        options.secretsJson = readOptionValue(
+          "--secrets-json requires a file path or - for stdin",
+        );
+        break;
+      case "--secrets-yaml":
+        options.secretsYaml = readOptionValue(
+          "--secrets-yaml requires a file path or - for stdin",
+        );
         break;
       case "--allow-plaintext-secrets":
         options.allowPlaintextSecrets = true;
@@ -710,9 +1515,34 @@ function parseCliArgs(args: string[]): CliCommand {
         options.namespace = value;
         break;
       }
+      case "--format": {
+        const value = readOptionValue(
+          "--format requires a format: md, env-example, or json-schema",
+          true,
+        );
+        if (
+          value !== "md" &&
+          value !== "env-example" &&
+          value !== "json-schema"
+        ) {
+          throw new Error(
+            `--format must be one of: md, env-example, json-schema (received <${value}>)`,
+          );
+        }
+        options.format = value;
+        break;
+      }
       case "--help":
       case "-h":
         return { name: "help", description: "Show help", options, args: [] };
+      case "--version":
+      case "-v":
+        return {
+          name: "version",
+          description: "Show version",
+          options,
+          args: [],
+        };
       default:
         if (arg.startsWith("-")) {
           throw new Error(
@@ -723,9 +1553,104 @@ function parseCliArgs(args: string[]): CliCommand {
     }
   }
 
+  if (command !== "generate" && command !== "init" && options.dryRun) {
+    throw new Error("--dry-run can only be used with generate or init");
+  }
+
+  if (
+    !["generate", "manifest", "kubernetes", "exec"].includes(command) &&
+    options.allowPlaintextSecrets
+  ) {
+    throw new Error(
+      "--allow-plaintext-secrets can only be used with generate, manifest, kubernetes, or exec",
+    );
+  }
+
+  if (
+    ![
+      "generate",
+      "check",
+      "diff",
+      "docs",
+      "secrets",
+      "manifest",
+      "kubernetes",
+      "exec",
+    ].includes(command) &&
+    projects.length > 0
+  ) {
+    throw new Error(`--project cannot be used with ${command}`);
+  }
+
+  if (command !== "secrets" && options.verify) {
+    throw new Error("--verify can only be used with secrets");
+  }
+
+  if (command !== "generate" && options.watch) {
+    throw new Error("--watch can only be used with generate");
+  }
+
+  if (options.secretsJson !== undefined && options.secretsYaml !== undefined) {
+    throw new Error(
+      "--secrets-json and --secrets-yaml cannot be used together",
+    );
+  }
+
+  if (
+    !["generate", "manifest", "kubernetes", "exec", "secrets"].includes(
+      command,
+    ) &&
+    (options.secretsJson !== undefined || options.secretsYaml !== undefined)
+  ) {
+    throw new Error(
+      "--secrets-json and --secrets-yaml can only be used with generate, manifest, kubernetes, exec, or secrets",
+    );
+  }
+
+  if (
+    options.watch &&
+    (options.secretsJson === "-" || options.secretsYaml === "-")
+  ) {
+    throw new Error("--watch cannot be used with stdin secrets (-)");
+  }
+
+  if (
+    command !== "generate" &&
+    !(command === "diff" && options.disk) &&
+    options.rebase !== undefined
+  ) {
+    throw new Error("--rebase can only be used with generate or diff --disk");
+  }
+
+  if (
+    command !== "generate" &&
+    !(command === "diff" && options.disk) &&
+    options.noEnvComments
+  ) {
+    throw new Error(
+      "--no-env-comments can only be used with generate or diff --disk",
+    );
+  }
+
   // Validate that --flat is only used with --rebase
   if (options.flat && !options.rebase) {
     throw new Error("--flat can only be used with --rebase");
+  }
+
+  if (command !== "diff" && options.disk) {
+    throw new Error("--disk can only be used with diff");
+  }
+
+  if (command !== "docs" && options.format !== undefined) {
+    throw new Error("--format can only be used with docs");
+  }
+
+  if (
+    command === "docs" &&
+    options.format === "json-schema" &&
+    projects.length > 0
+  ) {
+    throw new Error("--project cannot be used with docs --format json-schema");
   }
 
   if (
@@ -759,14 +1684,46 @@ function parseCliArgs(args: string[]): CliCommand {
         args: [],
       };
     case "diff":
-      if (parsedArgs.length !== 2) {
+      if (options.disk) {
+        if (parsedArgs.length !== 1) {
+          throw new Error(
+            "diff --disk command requires exactly one argument: the environment name",
+          );
+        }
+      } else if (parsedArgs.length !== 2) {
         throw new Error(
           "diff command requires exactly two arguments: the environment names",
         );
       }
       return {
         name: "diff",
-        description: "Compare two environments with secrets redacted",
+        description: options.disk
+          ? "Compare rendered environment against files on disk"
+          : "Compare two environments with secrets redacted",
+        options,
+        args: parsedArgs,
+      };
+    case "docs":
+      if (parsedArgs.length !== 1) {
+        throw new Error(
+          "docs command requires exactly one argument: the environment name",
+        );
+      }
+      return {
+        name: "docs",
+        description: "Print environment variable documentation",
+        options,
+        args: parsedArgs,
+      };
+    case "secrets":
+      if (parsedArgs.length !== 1) {
+        throw new Error(
+          "secrets command requires exactly one argument: the environment name",
+        );
+      }
+      return {
+        name: "secrets",
+        description: "List or verify required secret environment variables",
         options,
         args: parsedArgs,
       };
@@ -880,6 +1837,8 @@ export async function runCli() {
       command.options.cwd = targetDir;
       if (
         command.name !== "diff" &&
+        command.name !== "docs" &&
+        command.name !== "secrets" &&
         command.name !== "manifest" &&
         command.name !== "kubernetes" &&
         command.name !== "exec"
@@ -888,8 +1847,24 @@ export async function runCli() {
       }
     }
 
+    if (!command.options.watch) {
+      if (command.options.secretsJson !== undefined) {
+        setSecretOverrides(
+          await loadSecretsInput("json", command.options.secretsJson),
+        );
+      } else if (command.options.secretsYaml !== undefined) {
+        setSecretOverrides(
+          await loadSecretsInput("yaml", command.options.secretsYaml),
+        );
+      }
+    }
+
     // Validate rebase directory if specified
-    if (command.name === "generate" && command.options.rebase) {
+    if (
+      (command.name === "generate" ||
+        (command.name === "diff" && command.options.disk)) &&
+      command.options.rebase
+    ) {
       // get absolute path
       const rebaseDir = path.resolve(command.options.rebase);
 
@@ -908,25 +1883,32 @@ export async function runCli() {
         ? rebaseDir
         : path.join(rebaseDir, ".envs");
       command.options.rebase = envDir;
-      console.log(`Output directory set to: ${envDir}`);
+      if (command.name === "generate") {
+        console.log(`Output directory set to: ${envDir}`);
+      }
     }
 
     switch (command.name) {
       case "help":
         printHelp();
         break;
+      case "version":
+        console.log(VERSION);
+        break;
       case "generate":
-        {
+        if (command.options.watch) {
+          process.exitCode = await watchAndGenerate(args, process.cwd());
+        } else {
           const baseDir = command.options.rebase ?? process.cwd();
-          await generateEnvByName(
-            command.options.dryRun,
-            command.args[0],
-            baseDir,
-            command.options.noEnvComments,
-            command.options.projects,
-            command.options.flat,
-            command.options.allowPlaintextSecrets,
-          );
+          await generateEnvByName({
+            dryRun: command.options.dryRun,
+            envName: command.args[0],
+            outputRoot: baseDir,
+            noEnvComments: command.options.noEnvComments,
+            projects: command.options.projects,
+            flat: command.options.flat,
+            allowPlaintextSecrets: command.options.allowPlaintextSecrets,
+          });
         }
         break;
       case "check":
@@ -934,15 +1916,40 @@ export async function runCli() {
         break;
       case "diff":
         if (
-          await diffEnvironments(
-            command.args[0],
-            command.args[1],
-            process.cwd(),
-            command.options.projects,
-          )
+          command.options.disk
+            ? await diffEnvironmentAgainstDisk(
+                command.args[0],
+                process.cwd(),
+                command.options.rebase ?? process.cwd(),
+                command.options.projects,
+                command.options.noEnvComments,
+                command.options.flat,
+              )
+            : await diffEnvironments(
+                command.args[0],
+                command.args[1],
+                process.cwd(),
+                command.options.projects,
+              )
         ) {
           process.exitCode = 1;
         }
+        break;
+      case "docs":
+        await printEnvironmentDocs(
+          command.args[0],
+          process.cwd(),
+          command.options.projects,
+          command.options.format,
+        );
+        break;
+      case "secrets":
+        await printEnvironmentSecrets(
+          command.args[0],
+          process.cwd(),
+          command.options.projects,
+          command.options.verify,
+        );
         break;
       case "manifest":
         await printEnvironmentManifest(
@@ -984,5 +1991,7 @@ export async function runCli() {
       error instanceof Error ? error.message : String(error),
     );
     process.exit(1);
+  } finally {
+    setSecretOverrides(null);
   }
 }

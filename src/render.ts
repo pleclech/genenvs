@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, rename, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { envValueToString, serializeEnvObject } from "./env";
 import { serializeJsObject, serializeJsValue } from "./js";
@@ -17,6 +17,7 @@ import { serializeTomlObject } from "./toml";
 import type {
   ExportEnv,
   ExportEnvSchema,
+  GenerateEnvOptions,
   Prettify,
   RenderEnvOptions,
   RenderedEnvFile,
@@ -165,15 +166,18 @@ function collectRenderedEnvVariables(
         pathStartsWith(segments, valuePath),
     );
   const pathKey = valuePath.join(".");
-  const sourceEnv = Object.hasOwn(descriptions, pathKey)
-    ? descriptions[pathKey]?.sourceEnv
+  const metadata = Object.hasOwn(descriptions, pathKey)
+    ? descriptions[pathKey]
     : undefined;
+  const sourceEnv = metadata?.sourceEnv;
+  const description = metadata?.description;
   variables.set(name, {
     name,
     value:
       secret && secrets === "redact" ? "[REDACTED]" : envValueToString(value),
     secret,
     ...(sourceEnv ? { sourceEnv } : {}),
+    ...(description ? { description } : {}),
   });
 }
 
@@ -207,6 +211,7 @@ export function renderEnv<T extends ExportEnvSchema>(
       chunks: string[];
       format: RenderedEnvFormat;
       project: string;
+      hasSecrets: boolean;
       variables?: Map<string, RenderedEnvVariable>;
     }
   >();
@@ -335,12 +340,14 @@ export function renderEnv<T extends ExportEnvSchema>(
       const output: string[] = [];
       const variables =
         fileType === "ENV" ? new Map<string, RenderedEnvVariable>() : undefined;
-      plannedFiles.set(absPath, {
+      const plannedArtifact = {
         chunks: output,
         format: fileType.toLowerCase() as RenderedEnvFormat,
         project: config.project ?? "default",
+        hasSecrets: false,
         variables,
-      });
+      };
+      plannedFiles.set(absPath, plannedArtifact);
 
       if (!noEnvComments) {
         let header = `file generated on: ${generatedAt.toISOString()} - do not edit all modification will be lost !\n`;
@@ -361,7 +368,7 @@ export function renderEnv<T extends ExportEnvSchema>(
       }
 
       let jsObject: Record<string, unknown> | null = null;
-      const envEntries: [string, unknown][] = [];
+      let envObject: Record<string, unknown> | null = null;
       let yamlObject: Record<string, unknown> | null = null;
       let tomlObject: Record<string, unknown> | null = null;
 
@@ -384,6 +391,9 @@ export function renderEnv<T extends ExportEnvSchema>(
         );
         const selectedValue = getValueFromPath(_config.env, [...cleanPaths]);
         const containsMissingSecret = hasMissingSecret(selectedValue);
+        if (selectedSecret || containsMissingSecret) {
+          plannedArtifact.hasSecrets = true;
+        }
         if ((selectedSecret || containsMissingSecret) && secrets === "error") {
           throw new Error(
             `secret field <${selectedSecret?.path ?? cleanPaths.join(".")}> requires an explicit rendering policy`,
@@ -490,14 +500,14 @@ export function renderEnv<T extends ExportEnvSchema>(
             case "JS":
             case "TS":
               {
-                if (!jsObject) jsObject = {};
+                if (!jsObject) {
+                  jsObject = Object.create(null) as Record<string, unknown>;
+                }
                 let childObject = jsObject;
                 const lastKey = outPaths.pop();
                 for (const objPath of outPaths) {
-                  const nextObject = (childObject[objPath] ?? {}) as Record<
-                    string,
-                    unknown
-                  >;
+                  const nextObject = (childObject[objPath] ??
+                    Object.create(null)) as Record<string, unknown>;
                   childObject[objPath] = nextObject;
                   childObject = nextObject;
                 }
@@ -506,28 +516,52 @@ export function renderEnv<T extends ExportEnvSchema>(
               }
               break;
             case "ENV":
-              envEntries.push([outPaths.join("_"), entry.rendered]);
-              collectRenderedEnvVariables(
-                entry.selected,
-                entry.valuePath,
-                outPaths,
-                config.prefix,
-                secretPaths,
-                descriptions,
-                secrets,
-                variables as Map<string, RenderedEnvVariable>,
-              );
+              {
+                if (!envObject) {
+                  envObject = Object.create(null) as Record<string, unknown>;
+                }
+                let childObject = envObject;
+                const lastKey = outPaths[outPaths.length - 1];
+                const parentPaths = outPaths.slice(0, -1);
+                for (const objPath of parentPaths) {
+                  const existing = childObject[objPath];
+                  const nextObject =
+                    existing &&
+                    typeof existing === "object" &&
+                    !Array.isArray(existing)
+                      ? (existing as Record<string, unknown>)
+                      : (Object.create(null) as Record<string, unknown>);
+                  childObject[objPath] = nextObject;
+                  childObject = nextObject;
+                }
+                if (Object.hasOwn(childObject, lastKey)) {
+                  throw new Error(
+                    `duplicate ENV key <${outPaths.join("_").toUpperCase()}>`,
+                  );
+                }
+                childObject[lastKey] = entry.rendered;
+                collectRenderedEnvVariables(
+                  entry.selected,
+                  entry.valuePath,
+                  outPaths,
+                  config.prefix,
+                  secretPaths,
+                  descriptions,
+                  secrets,
+                  variables as Map<string, RenderedEnvVariable>,
+                );
+              }
               break;
             case "YAML":
               {
-                if (!yamlObject) yamlObject = {};
+                if (!yamlObject) {
+                  yamlObject = Object.create(null) as Record<string, unknown>;
+                }
                 let childObject = yamlObject;
                 const lastKey = outPaths.pop();
                 for (const objPath of outPaths) {
-                  const nextObject = (childObject[objPath] ?? {}) as Record<
-                    string,
-                    unknown
-                  >;
+                  const nextObject = (childObject[objPath] ??
+                    Object.create(null)) as Record<string, unknown>;
                   childObject[objPath] = nextObject;
                   childObject = nextObject;
                 }
@@ -537,12 +571,16 @@ export function renderEnv<T extends ExportEnvSchema>(
               break;
             case "TOML":
               {
-                if (!tomlObject) tomlObject = {};
+                if (!tomlObject) {
+                  tomlObject = Object.create(null) as Record<string, unknown>;
+                }
                 let current = tomlObject;
                 const lastKey = outPaths[outPaths.length - 1];
                 const parentPaths = outPaths.slice(0, -1);
                 for (const objPath of parentPaths) {
-                  current[objPath] = current[objPath] || {};
+                  current[objPath] =
+                    current[objPath] ||
+                    (Object.create(null) as Record<string, unknown>);
                   current = current[objPath] as Record<string, unknown>;
                 }
                 current[lastKey] = entry.rendered;
@@ -564,8 +602,8 @@ export function renderEnv<T extends ExportEnvSchema>(
         }
       }
 
-      if (envEntries.length > 0) {
-        const serialized = serializeEnvObject(envEntries, {
+      if (envObject) {
+        const serialized = serializeEnvObject(Object.entries(envObject), {
           format: "ENV",
           indent: "",
           prefix: config.prefix,
@@ -605,6 +643,7 @@ export function renderEnv<T extends ExportEnvSchema>(
     content: artifact.chunks.join(""),
     project: artifact.project,
     format: artifact.format,
+    ...(artifact.hasSecrets ? { hasSecrets: true } : {}),
     ...(artifact.variables
       ? { variables: Array.from(artifact.variables.values()) }
       : {}),
@@ -615,6 +654,13 @@ export function renderEnv<T extends ExportEnvSchema>(
  * Generates environment variable files based on configuration.
  */
 export async function generateEnv<T extends ExportEnvSchema>(
+  config: Prettify<ExportEnv<T>>,
+  options: GenerateEnvOptions,
+): Promise<void>;
+/**
+ * @deprecated Pass an options object (`generateEnv(config, options)`) instead.
+ */
+export async function generateEnv<T extends ExportEnvSchema>(
   dryRun: boolean,
   envName: string,
   config: Prettify<ExportEnv<T>>,
@@ -622,18 +668,67 @@ export async function generateEnv<T extends ExportEnvSchema>(
   modFIlename: string,
   baseDir: string,
   testWriter?: Writer,
-  noEnvComments = false,
+  noEnvComments?: boolean,
   projects?: string[],
-  flat = false,
-  allowPlaintextSecrets = false,
-) {
+  flat?: boolean,
+  allowPlaintextSecrets?: boolean,
+): Promise<void>;
+export async function generateEnv<T extends ExportEnvSchema>(
+  dryRunOrConfig: boolean | Prettify<ExportEnv<T>>,
+  envNameOrOptions: string | GenerateEnvOptions,
+  maybeConfig?: Prettify<ExportEnv<T>>,
+  maybeFileIndent?: string,
+  maybeModFilename?: string,
+  maybeBaseDir?: string,
+  maybeTestWriter?: Writer,
+  maybeNoEnvComments = false,
+  maybeProjects?: string[],
+  maybeFlat = false,
+  maybeAllowPlaintextSecrets = false,
+): Promise<void> {
+  const normalized: GenerateEnvOptions & { config: Prettify<ExportEnv<T>> } =
+    typeof dryRunOrConfig === "object" && dryRunOrConfig !== null
+      ? {
+          config: dryRunOrConfig,
+          ...(envNameOrOptions as GenerateEnvOptions),
+        }
+      : {
+          dryRun: dryRunOrConfig,
+          envName: envNameOrOptions as string,
+          config: maybeConfig as Prettify<ExportEnv<T>>,
+          fileIndent: maybeFileIndent,
+          sourceModulePath: maybeModFilename,
+          outputRoot: maybeBaseDir as string,
+          writer: maybeTestWriter,
+          noEnvComments: maybeNoEnvComments,
+          projects: maybeProjects,
+          flat: maybeFlat,
+          allowPlaintextSecrets: maybeAllowPlaintextSecrets,
+        };
+
+  const {
+    dryRun = false,
+    envName,
+    config,
+    fileIndent = "  ",
+    sourceModulePath: rawSourceModulePath,
+    outputRoot: baseDir,
+    writer: testWriter,
+    noEnvComments = false,
+    projects,
+    flat = false,
+    allowPlaintextSecrets = false,
+  } = normalized;
+
   const outputRoot = path.resolve(baseDir);
   let sourceModulePath: string | undefined;
-  try {
-    await lstat(modFIlename);
-    sourceModulePath = modFIlename;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  if (rawSourceModulePath) {
+    try {
+      await lstat(rawSourceModulePath);
+      sourceModulePath = rawSourceModulePath;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
   const renderedFiles = renderEnv(config, {
     fileIndent,
@@ -662,12 +757,14 @@ export async function generateEnv<T extends ExportEnvSchema>(
     absPath: string;
     backupPath?: string;
     committed: boolean;
+    hasSecrets: boolean;
     tempPath: string;
   }> = [];
 
   try {
     for (const renderedFile of renderedFiles) {
       const absPath = renderedFile.path;
+      const hasSecrets = Boolean(renderedFile.hasSecrets);
       console.log(`generating env file: ${envName} → ${absPath}`);
       await mkdir(path.dirname(absPath), { recursive: true });
       await validateDestinationPath(outputRoot, absPath);
@@ -675,8 +772,13 @@ export async function generateEnv<T extends ExportEnvSchema>(
         path.dirname(absPath),
         `.${path.basename(absPath)}.genenvs-${crypto.randomUUID()}.tmp`,
       );
-      stagedFiles.push({ absPath, committed: false, tempPath });
-      await Bun.write(tempPath, renderedFile.content);
+      stagedFiles.push({ absPath, committed: false, hasSecrets, tempPath });
+      if (hasSecrets) {
+        await writeFile(tempPath, renderedFile.content, { mode: 0o600 });
+        await chmod(tempPath, 0o600);
+      } else {
+        await Bun.write(tempPath, renderedFile.content);
+      }
     }
 
     for (const stagedFile of stagedFiles) {
@@ -688,7 +790,10 @@ export async function generateEnv<T extends ExportEnvSchema>(
             `output destination <${stagedFile.absPath}> must be a regular file`,
           );
         }
-        await chmod(stagedFile.tempPath, targetStat.mode & 0o7777);
+        await chmod(
+          stagedFile.tempPath,
+          stagedFile.hasSecrets ? 0o600 : targetStat.mode & 0o7777,
+        );
         stagedFile.backupPath = `${stagedFile.absPath}.genenvs-${crypto.randomUUID()}.bak`;
         await rename(stagedFile.absPath, stagedFile.backupPath);
       } catch (error) {

@@ -273,4 +273,60 @@ describe("JavaScript Serialization", () => {
       expect(generatedModule.descriptionInjected).toBeUndefined();
     },
   );
+
+  test("rejects invalid Date and circular references, and escapes comment control characters", async () => {
+    const InvalidDateSchema = type({ when: "unknown" });
+    const invalidEnv = makeEnv(InvalidDateSchema, {
+      when: new Date("invalid-date"),
+    });
+    const invalidConfig = makeConfig(invalidEnv, {
+      file: "invalid-date.js",
+      dirs: ["."],
+      keys: [".when"],
+    });
+    await expect(
+      generateEnv(invalidConfig, {
+        dryRun: true,
+        envName: "invalid-date",
+        outputRoot: tempDir,
+        writer,
+      }),
+    ).rejects.toThrow(/invalid Date/i);
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const CyclicSchema = type({ obj: "unknown" });
+    const cyclicEnv = makeEnv(CyclicSchema, { obj: cyclic });
+    const cyclicConfig = makeConfig(cyclicEnv, {
+      file: "cyclic.js",
+      dirs: ["."],
+      keys: [".obj"],
+    });
+    await expect(
+      generateEnv(cyclicConfig, {
+        dryRun: true,
+        envName: "cyclic",
+        outputRoot: tempDir,
+        writer,
+      }),
+    ).rejects.toThrow(/circular reference in JS value/i);
+
+    const ControlSchema = type({
+      value: type("string").describe("safe\u0007bell\u007fend"),
+    });
+    const controlEnv = makeEnv(ControlSchema, { value: "ok" });
+    const controlConfig = makeConfig(controlEnv, {
+      file: "control.js",
+      dirs: ["."],
+      keys: [".value"],
+    });
+    const controlWriter = new TestWriter();
+    await generateEnv(controlConfig, {
+      dryRun: true,
+      envName: "control",
+      outputRoot: tempDir,
+      writer: controlWriter,
+    });
+    expect(controlWriter.toString()).toContain("// safe\\u0007bell\\u007fend");
+  });
 });
