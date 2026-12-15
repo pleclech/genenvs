@@ -1,0 +1,123 @@
+name: Release Standalone Binaries
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - package.json
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-binaries-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-binaries:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.0"
+
+      - name: Read package version
+        id: pkg
+        run: |
+          VER=$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(String(pkg.version ?? ""));')
+          if ! [[ "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid SemVer version: ${VER}" >&2
+            exit 1
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check if GitHub release already exists
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.pkg.outputs.version }}
+        run: |
+          if gh release view "v${VER}" >/dev/null 2>&1; then
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+            echo "Release v${VER} already exists; skipping."
+          else
+            echo "exists=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Run release checks
+        if: steps.check.outputs.exists == 'false'
+        run: bun run release:check
+
+      - name: Cross-compile and verify standalone binaries
+        if: steps.check.outputs.exists == 'false'
+        env:
+          VER: ${{ steps.pkg.outputs.version }}
+        run: |
+          mkdir -p dist/releases
+          for target in linux-x64 linux-arm64 darwin-arm64 darwin-x64; do
+            bun build src/index.ts --compile --minify --target="bun-${target}" --outfile="dist/releases/genenvs-${target}"
+          done
+
+          ACTUAL_VER=$(./dist/releases/genenvs-linux-x64 --version)
+          if [ "${ACTUAL_VER}" != "${VER}" ]; then
+            echo "Version mismatch: expected ${VER}, got ${ACTUAL_VER}" >&2
+            exit 1
+          fi
+
+          HELP_OUT=$(./dist/releases/genenvs-linux-x64 help)
+          for token in "explain" "--secrets-env" "gitops"; do
+            if ! grep -Fq -- "${token}" <<< "${HELP_OUT}"; then
+              echo "Compiled CLI help output missing expected token: ${token}" >&2
+              exit 1
+            fi
+          done
+
+          # End-to-end zero-node_modules smoke test
+          TMP_SMOKE=$(mktemp -d)
+          trap 'rm -rf "${TMP_SMOKE}"' EXIT
+          cat > "${TMP_SMOKE}/prod.env.ts" <<'EOF'
+          import { makeConfig, makeEnv, secretEnv, type } from "@atoc/genenvs";
+          const Schema = type({ host: "string", pass: secretEnv("SMOKE_PASS") });
+          export const config = makeConfig(
+            makeEnv(Schema, { host: "smoke.internal" }),
+            { project: "api", file: ".env", dirs: ["out"], keys: [".host", ".pass"] },
+          );
+          EOF
+          ./dist/releases/genenvs-linux-x64 check --cwd "${TMP_SMOKE}"
+          EXEC_OUT=$(printf "SMOKE_PASS: smoke-secret\n" | ./dist/releases/genenvs-linux-x64 exec prod --cwd "${TMP_SMOKE}" --secrets-yaml - --allow-plaintext-secrets -- /bin/sh -c 'printf "%s:%s" "$HOST" "$PASS"')
+          if [ "${EXEC_OUT}" != "smoke.internal:smoke-secret" ]; then
+            echo "Compiled binary E2E check failed: ${EXEC_OUT}" >&2
+            exit 1
+          fi
+
+          for target in linux-x64 linux-arm64 darwin-arm64 darwin-x64; do
+            cp "dist/releases/genenvs-${target}" "${TMP_SMOKE}/genenvs"
+            chmod +x "${TMP_SMOKE}/genenvs"
+            tar -C "${TMP_SMOKE}" -czf "dist/releases/genenvs-${target}.tar.gz" genenvs
+            rm -f "${TMP_SMOKE}/genenvs" "dist/releases/genenvs-${target}"
+          done
+          (cd dist/releases && sha256sum genenvs-*.tar.gz > SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.pkg.outputs.version }}
+        run: |
+          PRERELEASE_FLAG=()
+          if [[ "${VER}" == *-* ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+          gh release create "v${VER}" \
+            dist/releases/genenvs-*.tar.gz \
+            dist/releases/SHA256SUMS.txt \
+            "${PRERELEASE_FLAG[@]}" \
+            --target "${GITHUB_SHA}" \
+            --title "v${VER}" \
+            --generate-notes

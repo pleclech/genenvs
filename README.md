@@ -30,6 +30,8 @@ Requires **Bun >= 1.3.0** to run the CLI (your target apps and services can be i
 bun add @atoc/genenvs
 ```
 
+For CI runners or stacks without Bun installed, standalone prebuilt CLI binaries (`genenvs-linux-x64.tar.gz`, `genenvs-linux-arm64.tar.gz`, `genenvs-darwin-arm64.tar.gz`, `genenvs-darwin-x64.tar.gz`) are published on [GitHub Releases](https://github.com/pleclech/genenvs/releases), or can be built locally with `bun run build:binary`. Compiled binaries resolve `import ... from "@atoc/genenvs"` using their built-in runtime (no `node_modules` needed at runtime; keep `@atoc/genenvs` installed locally only for editor TypeScript autocomplete).
+
 <details>
 <summary>Alternative: install from the GitLab Package Registry</summary>
 
@@ -260,7 +262,7 @@ Schema `.describe(...)` annotations are emitted as comments across all file form
 | `genenvs check` | Validate all `*.env.ts` schemas, paths, and serializers | Never prints values; hides raw import error messages to avoid secret leaks (run `bun <env>.env.ts` locally for the full stack trace) |
 | `genenvs diff <left> <right>` | Print unified hunk diffs (`@@ ... @@`) across two envs | Redacts secrets as `[REDACTED]`; exits `0` when identical, `1` when different |
 | `genenvs diff <env> --disk` | Compare rendered output against committed files on disk (ignoring generated timestamp headers) | Redacts secret `.env` keys from disk before diffing; refuses secret-bearing non-`.env` files; exits `0` when in sync, `1` on drift or missing files |
-| `genenvs diff --all --disk` | Compare every environment against committed files on disk (skips `base.env.ts`; assumes per-env output paths) | Same secret-safe disk checks across all envs; exits `0` when all are in sync, `1` if any drifted |
+| `genenvs diff --all --disk` | Compare every environment against committed files on disk (skips `base.env.ts` and `*.override.env.ts`; assumes per-env output paths) | Same secret-safe disk checks across all envs; exits `0` when all are in sync, `1` if any drifted |
 | `genenvs explain <env> <key>` | Trace a rendered ENV variable name or schema dot-path across projects and output files | Redacts secrets (`[REDACTED]`) and shows `Source env` (`set`/`unset`) without printing secret values |
 | `genenvs docs <env>` | Print variable documentation as a Markdown table (`--format md`), `.env.example` (`--format env-example`), or JSON Schema (`--format json-schema`) | Redacts secrets (`[REDACTED]` in Markdown, empty in `.env.example`, `writeOnly: true` with no `default` in JSON Schema) |
 | `genenvs secrets <env>` | List required secret environment variables (or verify availability with `--verify`) | Never prints secret values; `--verify` exits `1` listing all missing secrets |
@@ -292,7 +294,7 @@ Run `genenvs help` (or `genenvs --help`) for inline usage. Options with values a
 | `--extract-secrets-yaml <path\|->` | `import` | Write detected secrets from a single imported `.env` as `0600` YAML or stdout (`-`) for piping into `sops` |
 | `--dry-run` | `generate`, `init`, `import` | Preview outputs without writing files |
 | `--disk` | `diff` | Compare rendered outputs against files on disk (supports `--all`, `--rebase`, `--flat`, `--no-env-comments`) |
-| `--all` | `diff --disk` | Check every `<env>.env.ts` environment against disk (skips `base.env.ts`, takes no env argument) |
+| `--all` | `diff --disk` | Check every `<env>.env.ts` environment against disk (skips `base.env.ts` and `*.override.env.ts`, takes no env argument) |
 | `--verify` | `secrets` | Verify required `sourceEnv` secrets are set and non-empty |
 | `--watch` | `generate` | Watch `*.env.ts` files and regenerate on changes |
 | `--format <type>` | `docs` | Output format: `md` (default), `env-example`, or `json-schema` |

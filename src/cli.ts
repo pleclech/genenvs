@@ -23,10 +23,21 @@ import type {
 } from "./types";
 import { serializeYamlObject } from "./yaml";
 
-export const VERSION = "2.4.0";
+export const VERSION = "2.4.1";
+
+export function isCompiledBinaryEntryPath(
+  entryPath: string | undefined = process.argv[1],
+): boolean {
+  return Boolean(
+    entryPath &&
+      (entryPath.startsWith("/$bunfs/") ||
+        entryPath.startsWith("B:/~BUN/") ||
+        entryPath.startsWith("B:\\~BUN\\")),
+  );
+}
 
 const INITIAL_SCRIPT_PATH =
-  process.argv[1] && !process.argv[1].startsWith("/$bunfs/")
+  process.argv[1] && !isCompiledBinaryEntryPath(process.argv[1])
     ? path.resolve(process.argv[1])
     : undefined;
 
@@ -776,12 +787,14 @@ async function diffEnvironmentAgainstDisk(
 async function scanEnvironmentNames(
   baseDir: string,
   includeBase: boolean,
+  includeOverrides = true,
 ): Promise<string[]> {
   const glob = new Glob("*.env.ts");
   const environmentNames: string[] = [];
   for await (const file of glob.scan(baseDir)) {
     const envName = file.replace(/\.env\.ts$/, "");
     if (!includeBase && envName === "base") continue;
+    if (!includeOverrides && envName.endsWith(".override")) continue;
     environmentNames.push(envName);
   }
   environmentNames.sort((left, right) => left.localeCompare(right));
@@ -795,7 +808,7 @@ async function diffAllEnvironmentsAgainstDisk(
   noEnvComments = false,
   flat = false,
 ): Promise<boolean> {
-  const environmentNames = await scanEnvironmentNames(baseDir, false);
+  const environmentNames = await scanEnvironmentNames(baseDir, false, false);
   if (environmentNames.length === 0) {
     throw new Error(`No environment files found in ${baseDir}`);
   }
@@ -1908,7 +1921,7 @@ Commands:
 Options:
   --dry-run             Show what would be generated without writing files
   --disk                Compare rendered files against committed files on disk (diff only)
-  --all                 Compare every environment against disk (diff --disk only)
+  --all                 Compare every environment against disk (diff --disk only; skips base and *.override.env.ts)
   --verify              Verify required secrets are set and non-empty (secrets only)
   --watch               Watch *.env.ts files and regenerate on changes (generate only)
   --allow-plaintext-secrets

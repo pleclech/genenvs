@@ -4,6 +4,20 @@ All notable changes to `@atoc/genenvs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.4.1]
+
+### Added
+- GitHub Releases workflow (`.github/workflows/release-binaries.yml`) cross-compiling minified standalone CLI binaries (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`) packaged as `.tar.gz` archives with `SHA256SUMS.txt` and end-to-end zero-`node_modules` smoke tests.
+- Built-in `@atoc/genenvs` `Bun.plugin` (`build.module`) virtual module resolver in compiled binaries so `*.env.ts` modules execute with zero `node_modules` at runtime.
+
+### Fixed
+- Shared in-memory `secretOverrides` via `globalThis[Symbol.for("@atoc/genenvs/secretOverrides")]` so `--secrets-json`, `--secrets-yaml`, and `--secrets-env` work across dual module instances (compiled binaries and global `bunx` installs).
+- Skipped `*.override.env.ts` alongside `base.env.ts` in `genenvs diff --all --disk` to prevent false drift from gitignored local overrides.
+- Added `--minify` to `build:binary` and unified cross-platform compiled-binary detection (`/$bunfs/`, `B:/~BUN/`, `B:\\~BUN\\`).
+
+### Documentation
+- Documented standalone `.tar.gz` binary downloads on GitHub Releases and `*.override.env.ts` skipping in `README.md`.
+
 ## [2.4.0]
 
 ### Added

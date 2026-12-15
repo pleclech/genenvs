@@ -10,6 +10,7 @@ import {
   renderEnv,
   type,
 } from "./index";
+import { secretEnv, setSecretOverrides } from "./secrets";
 import type { SchemaNode } from "./types";
 
 const TEST_ENV_VAR = "GENENVS_TEST_VALUE";
@@ -344,5 +345,23 @@ describe("getValueFromPath error safety", () => {
     expect((caughtError as Error).message).not.toContain(
       "sensitive-parent-value",
     );
+  });
+});
+
+describe("global secretOverrides store", () => {
+  test("shares overrides through Symbol.for globalThis slot across module instances", () => {
+    const sym = Symbol.for("@atoc/genenvs/secretOverrides");
+    const Schema = type({ pass: secretEnv("SHARED_SLOT_PASS") });
+
+    setSecretOverrides(new Map([["SHARED_SLOT_PASS", "from-shared-slot"]]));
+    try {
+      expect((globalThis as Record<symbol, unknown>)[sym]).toBeInstanceOf(Map);
+      const env = makeEnv(Schema, {});
+      expect(env.pass).toBe("from-shared-slot");
+    } finally {
+      setSecretOverrides(null);
+    }
+
+    expect((globalThis as Record<symbol, unknown>)[sym]).toBeUndefined();
   });
 });

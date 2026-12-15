@@ -1,6 +1,6 @@
 {
   "name": "@atoc/genenvs",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "description": "Type-safe environment configuration generator for any stack (powered by Bun and ArkType). Validate, diff, and emit .env, YAML, TOML, JS/TS, Kubernetes YAML, or JSON manifests.",
   "keywords": [
     "env",
@@ -27,7 +27,7 @@
     "format": "biome format .",
     "format:fix": "biome format --write .",
     "build": "rm -rf ./dist && bun build src/index.ts --target=bun --outdir=./dist/ && tsc -p tsconfig.build.json",
-    "build:binary": "bun build src/index.ts --compile --outfile=./dist/genenvs",
+    "build:binary": "bun build src/index.ts --compile --minify --outfile=./dist/genenvs",
     "artifact:check": "bun scripts/verify-artifact.ts",
     "release:check": "bun install --frozen-lockfile && bun run typecheck && bun run lint && bun run format && bun run test && bun run build && bun run artifact:check",
     "ci:build": "bun run release:check",

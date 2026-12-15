@@ -129,15 +129,28 @@ export function assertNoMissingSecrets(
   }
 }
 
-let secretOverrides: ReadonlyMap<string, string> | null = null;
+const SECRET_OVERRIDES_SYMBOL = Symbol.for("@atoc/genenvs/secretOverrides");
+
+function getSecretOverridesStore(): ReadonlyMap<string, string> | null {
+  const store = (globalThis as Record<symbol, unknown>)[
+    SECRET_OVERRIDES_SYMBOL
+  ];
+  return store instanceof Map ? store : null;
+}
 
 export function setSecretOverrides(
   overrides: ReadonlyMap<string, string> | null,
 ): void {
-  secretOverrides = overrides;
+  const globalStore = globalThis as Record<symbol, unknown>;
+  if (overrides === null) {
+    delete globalStore[SECRET_OVERRIDES_SYMBOL];
+    return;
+  }
+  globalStore[SECRET_OVERRIDES_SYMBOL] = overrides;
 }
 
 export function getSecretValue(name: string): string | undefined {
+  const secretOverrides = getSecretOverridesStore();
   if (secretOverrides?.has(name)) {
     return secretOverrides.get(name);
   }

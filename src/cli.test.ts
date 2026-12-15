@@ -1475,7 +1475,7 @@ export const config = makeConfig(
     for (const versionArg of ["--version", "-v", "version"]) {
       const versionResult = await runCli([versionArg]);
       expect(versionResult.exitCode).toBe(0);
-      expect(versionResult.stdout.trim()).toBe("2.4.0");
+      expect(versionResult.stdout.trim()).toBe("2.4.1");
     }
 
     const dryRunCheck = await runCli(["check", "--dry-run"]);
@@ -2542,6 +2542,16 @@ import { EnvSchema, baseEnv } from "./base.env";
 export const config = makeConfig(
   makeEnv(EnvSchema, baseEnv, { env: "prod", host: "prod.internal" }),
   { project: "api", file: ".env", dirs: ["prod-out"], keys: [".env", ".host"] },
+);
+`,
+    );
+    await writeFile(
+      path.join(projectDir, "local.override.env.ts"),
+      `import { makeConfig, makeEnv } from ${JSON.stringify(packageUrl)};
+import { EnvSchema, baseEnv } from "./base.env";
+export const config = makeConfig(
+  makeEnv(EnvSchema, baseEnv, { env: "local-override", host: "127.0.0.1" }),
+  { project: "api", file: ".env", dirs: ["override-out"], keys: [".env", ".host"] },
 );
 `,
     );
