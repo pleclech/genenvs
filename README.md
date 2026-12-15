@@ -20,7 +20,18 @@ base.env.ts + prod.env.ts  (ArkType schema + environment overrides)
        └── + secrets in memory (sops / CI)    ──▶ .env · .yaml · .toml · .js/.ts · K8s · JSON
 ```
 
-**Contents:** [Installation](#installation) · [Quick Start](#quick-start) · [Secrets](#secrets-secretenv--sops--age) · [Multi-App & Formats](#multi-app-exports--formats) · [CLI Reference](#cli-reference) · [Programmatic API](#programmatic-api) · [Guides](#guides) · [Development](#development)
+![genenvs terminal demo](https://raw.githubusercontent.com/pleclech/genenvs/main/docs/demo.svg)
+
+**Contents:** [How It Compares](#how-it-compares) · [Installation](#installation) · [Quick Start](#quick-start) · [Secrets](#secrets-secretenv--sops--age) · [Multi-App & Formats](#multi-app-exports--formats) · [CLI Reference](#cli-reference) · [Programmatic API](#programmatic-api) · [Guides](#guides) · [Development](#development)
+
+## How It Compares
+
+| Tool | Primary job | How `genenvs` differs |
+| --- | --- | --- |
+| **ArkEnv / T3 Env** | Runtime `process.env` validation inside JS/TS apps | `genenvs` runs at build/deploy time to **generate, diff, and check** config files (`.env`, YAML, TOML, JS/TS, K8s) for **any** language or stack. They pair well together. |
+| **dotenvx** | Encrypting `.env` files and injecting them at runtime | `genenvs` adds typed ArkType schemas, environment inheritance, and multi-format output, while delegating encryption to standard tools (`sops`/`age`, CI, Vault). |
+| **CUE / Dhall / Jsonnet** | Dedicated configuration languages with schema validation | `genenvs` uses plain **TypeScript + ArkType** — no new DSL to learn, full IDE autocomplete, and built-in secret redaction (`[REDACTED]`). |
+| **Helm / Kustomize** | Kubernetes-specific templating and overlays | `genenvs` covers both Kubernetes (`ConfigMap`/`Secret`/`ExternalSecret`) **and** non-K8s targets (`.env`, YAML, TOML, Docker/systemd `exec`) from one schema. |
 
 ## Installation
 

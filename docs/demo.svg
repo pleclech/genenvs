@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 470" width="820" height="470" role="img" aria-label="genenvs terminal demo showing check, diff, and generate --dry-run">
+  <style>
+    .bg { fill: #0d1117; }
+    .border { fill: none; stroke: #30363d; stroke-width: 1; }
+    .titlebar { fill: #161b22; }
+    .divider { stroke: #30363d; stroke-width: 1; }
+    .title {
+      fill: #8b949e;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .term {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      font-size: 13.5px;
+      white-space: pre;
+    }
+    .prompt { fill: #3fb950; font-weight: 600; }
+    .cmd { fill: #e6edf3; font-weight: 600; }
+    .text { fill: #e6edf3; }
+    .muted { fill: #8b949e; }
+    .comment { fill: #8b949e; font-style: italic; }
+    .green { fill: #3fb950; }
+    .red { fill: #ff7b72; }
+    .cyan { fill: #79c0ff; }
+    .str { fill: #a5d6ff; }
+    .amber { fill: #d29922; font-weight: 600; }
+
+    .s1-cmd { opacity: 0; animation: show-s1-cmd 15s linear infinite; }
+    .s1-out1 { opacity: 0; animation: show-s1-out1 15s linear infinite; }
+    .s1-out2 { opacity: 0; animation: show-s1-out2 15s linear infinite; }
+    .s2-cmd { opacity: 0; animation: show-s2-cmd 15s linear infinite; }
+    .s2-hdr { opacity: 0; animation: show-s2-hdr 15s linear infinite; }
+    .s2-del { opacity: 0; animation: show-s2-del 15s linear infinite; }
+    .s2-add { opacity: 0; animation: show-s2-add 15s linear infinite; }
+    .s3-cmd { opacity: 0; animation: show-s3-cmd 15s linear infinite; }
+    .s3-hdr { opacity: 0; animation: show-s3-hdr 15s linear infinite; }
+    .s3-body1 { opacity: 0; animation: show-s3-body1 15s linear infinite; }
+    .s3-body2 { opacity: 0; animation: show-s3-body2 15s linear infinite; }
+
+    @keyframes show-s1-cmd {
+      0%, 2.5% { opacity: 0; }
+      3.5%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+    @keyframes show-s1-out1 {
+      0%, 7% { opacity: 0; }
+      8%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+    @keyframes show-s1-out2 {
+      0%, 12% { opacity: 0; }
+      13%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+    @keyframes show-s2-cmd {
+      0%, 21% { opacity: 0; }
+      22%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+    @keyframes show-s2-hdr {
+      0%, 27% { opacity: 0; }
+      28%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+    @keyframes show-s2-del {
+      0%, 33% { opacity: 0; }
+      34%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+    @keyframes show-s2-add {
+      0%, 40% { opacity: 0; }
+      41%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+    @keyframes show-s3-cmd {
+      0%, 52% { opacity: 0; }
+      53%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+    @keyframes show-s3-hdr {
+      0%, 57.5% { opacity: 0; }
+      58.5%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+    @keyframes show-s3-body1 {
+      0%, 62% { opacity: 0; }
+      63%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+    @keyframes show-s3-body2 {
+      0%, 67% { opacity: 0; }
+      68%, 96% { opacity: 1; }
+      99%, 100% { opacity: 0; }
+    }
+  </style>
+
+  <!-- Window Frame -->
+  <rect class="bg" x="0.5" y="0.5" width="819" height="469" rx="10" />
+  <path class="titlebar" d="M 10.5 0.5 H 809.5 A 9.5 9.5 0 0 1 819.5 10 V 38 H 0.5 V 10 A 9.5 9.5 0 0 1 10.5 0.5 Z" />
+  <line class="divider" x1="0.5" y1="38" x2="819.5" y2="38" />
+  <rect class="border" x="0.5" y="0.5" width="819" height="469" rx="10" />
+
+  <!-- macOS Traffic Lights -->
+  <circle cx="20" cy="19" r="6" fill="#ff5f56" />
+  <circle cx="40" cy="19" r="6" fill="#ffbd2e" />
+  <circle cx="60" cy="19" r="6" fill="#27c93f" />
+  <text class="title" x="410" y="23" text-anchor="middle">genenvs — zsh</text>
+
+  <!-- Step 1: genenvs check -->
+  <text class="term s1-cmd" x="22" y="62" xml:space="preserve"><tspan class="prompt">$</tspan> <tspan class="cmd">genenvs check</tspan></text>
+  <g class="s1-out1">
+    <text class="term" x="22" y="80" xml:space="preserve"><tspan class="green">✓</tspan> <tspan class="text">base</tspan></text>
+    <text class="term" x="22" y="98" xml:space="preserve"><tspan class="green">✓</tspan> <tspan class="text">local</tspan></text>
+    <text class="term" x="22" y="116" xml:space="preserve"><tspan class="green">✓</tspan> <tspan class="text">prod</tspan></text>
+  </g>
+  <text class="term muted s1-out2" x="22" y="134" xml:space="preserve">Checked 3 environments</text>
+
+  <!-- Step 2: genenvs diff local prod -->
+  <text class="term s2-cmd" x="22" y="160" xml:space="preserve"><tspan class="prompt">$</tspan> <tspan class="cmd">genenvs diff local prod</tspan></text>
+  <g class="s2-hdr">
+    <text class="term muted" x="22" y="178" xml:space="preserve">--- local:.env</text>
+    <text class="term muted" x="22" y="196" xml:space="preserve">+++ prod:.env</text>
+    <text class="term cyan" x="22" y="214" xml:space="preserve">@@ -1,4 +1,4 @@</text>
+  </g>
+  <g class="s2-del">
+    <text class="term red" x="22" y="232" xml:space="preserve">-DATABASE_HOST="localhost"</text>
+    <text class="term red" x="22" y="250" xml:space="preserve">-DATABASE_PORT=5433</text>
+  </g>
+  <g class="s2-add">
+    <text class="term green" x="22" y="268" xml:space="preserve">+DATABASE_HOST="prod-db.example.com"</text>
+    <text class="term green" x="22" y="286" xml:space="preserve">+DATABASE_PORT=5432</text>
+    <text class="term" x="22" y="304" xml:space="preserve"><tspan class="text"> DATABASE_PASS="</tspan><tspan class="amber">[REDACTED]</tspan><tspan class="text">"</tspan></text>
+  </g>
+
+  <!-- Step 3: genenvs generate prod dry-run -->
+  <text class="term s3-cmd" x="22" y="330" xml:space="preserve"><tspan class="prompt">$</tspan> <tspan class="cmd">genenvs generate prod --dry-run</tspan></text>
+  <text class="term muted s3-hdr" x="22" y="348" xml:space="preserve">generating yaml file: prod → ./config/config.yaml</text>
+  <g class="s3-body1">
+    <text class="term cyan" x="22" y="366" xml:space="preserve">database:</text>
+    <text class="term comment" x="22" y="384" xml:space="preserve">  # Database host</text>
+    <text class="term" x="22" y="402" xml:space="preserve">  <tspan class="cyan">host:</tspan> <tspan class="str">"prod-db.example.com"</tspan></text>
+    <text class="term" x="22" y="420" xml:space="preserve">  <tspan class="cyan">port:</tspan> <tspan class="cyan">5432</tspan></text>
+  </g>
+  <g class="s3-body2">
+    <text class="term comment" x="22" y="438" xml:space="preserve">  # Database password</text>
+    <text class="term" x="22" y="456" xml:space="preserve">  <tspan class="cyan">pass:</tspan> <tspan class="str">"</tspan><tspan class="amber">[REDACTED]</tspan><tspan class="str">"</tspan></text>
+  </g>
+</svg>

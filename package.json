@@ -59,7 +59,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://git-lab.atouchofcode.com/pub/libs/genenvs"
+    "url": "git+https://github.com/pleclech/genenvs.git"
+  },
+  "homepage": "https://github.com/pleclech/genenvs#readme",
+  "bugs": {
+    "url": "https://github.com/pleclech/genenvs/issues"
   },
   "publishConfig": {
     "access": "public"
