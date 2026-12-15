@@ -486,7 +486,7 @@ describe("generation destination safety", () => {
   test("stripPrefix unwraps scoped paths across yaml, js, toml, and env while preserving secrets and descriptions", async () => {
     const outputRoot = await mkdtemp(joinTmp("genenvs-strip-prefix-"));
     const ScopedSchema = type({
-      scoring: type({
+      api: type({
         database: "string",
         databases: {
           main: {
@@ -497,7 +497,7 @@ describe("generation destination safety", () => {
       }),
     });
     const env = makeEnv(ScopedSchema, {
-      scoring: {
+      api: {
         database: "main",
         databases: {
           main: { host: "127.0.0.1", password: "db-secret-value" },
@@ -511,29 +511,29 @@ describe("generation destination safety", () => {
         project: "yaml-subkeys",
         file: "db.yaml",
         dirs: ["yaml"],
-        stripPrefix: ".scoring",
-        keys: [".scoring.database", ".scoring.databases"],
+        stripPrefix: ".api",
+        keys: [".api.database", ".api.databases"],
       },
       {
         project: "js-whole",
         file: "db.js",
         dirs: ["js"],
-        stripPrefix: ".scoring",
-        keys: [".scoring"],
+        stripPrefix: ".api",
+        keys: [".api"],
       },
       {
         project: "toml-sub",
         file: "db.toml",
         dirs: ["toml"],
-        stripPrefix: ".scoring.databases",
-        keys: [".scoring.databases.main"],
+        stripPrefix: ".api.databases",
+        keys: [".api.databases.main"],
       },
       {
         project: "env-whole",
         file: "db.env",
         dirs: ["env"],
-        stripPrefix: ".scoring",
-        keys: [".scoring"],
+        stripPrefix: ".api",
+        keys: [".api"],
       },
     );
 
@@ -552,7 +552,7 @@ describe("generation destination safety", () => {
       databases: { main: { host: "127.0.0.1", password: "[REDACTED]" } },
     });
     expect(yamlArtifact?.content).toContain("# Database host");
-    expect(jsArtifact?.content).not.toContain("scoring:");
+    expect(jsArtifact?.content).not.toContain("api:");
     expect(jsArtifact?.content).toContain("// Database host");
     expect(jsArtifact?.content).toContain('password: "[REDACTED]"');
     expect(Bun.TOML.parse(tomlArtifact?.content ?? "")).toEqual({
@@ -576,18 +576,18 @@ describe("generation destination safety", () => {
         projects: ["js-whole"],
         secrets: "error",
       }),
-    ).toThrow(/secret field <scoring\.databases\.main\.password>/);
+    ).toThrow(/secret field <api\.databases\.main\.password>/);
   });
 
   test("stripPrefix rejects mismatched prefixes and leaf targets", async () => {
     const outputRoot = await mkdtemp(joinTmp("genenvs-strip-invalid-"));
     const ScopedSchema = type({
       other: "string",
-      scoring: { label: "string" },
+      api: { label: "string" },
     });
     const env = makeEnv(ScopedSchema, {
       other: "x",
-      scoring: { label: "y" },
+      api: { label: "y" },
     });
 
     expect(() =>
@@ -595,7 +595,7 @@ describe("generation destination safety", () => {
         makeConfig(env, {
           file: "a.yaml",
           dirs: ["."],
-          stripPrefix: ".scoring",
+          stripPrefix: ".api",
           keys: [".other"],
         }),
         { generatedAt: new Date(0), outputRoot },
@@ -607,8 +607,8 @@ describe("generation destination safety", () => {
         makeConfig(env, {
           file: "b.yaml",
           dirs: ["."],
-          stripPrefix: ".scoring.label",
-          keys: [".scoring.label"],
+          stripPrefix: ".api.label",
+          keys: [".api.label"],
         }),
         { generatedAt: new Date(0), outputRoot },
       ),
@@ -760,20 +760,20 @@ describe("generation destination safety", () => {
   test("stripPrefix redacts child keys when an entire stripped subtree is marked secret", async () => {
     const outputRoot = await mkdtemp(joinTmp("genenvs-strip-secret-obj-"));
     const SecretObjSchema = type({
-      scoring: type({
+      api: type({
         user: "string",
         password: "string",
       }).configure({ secret: true }),
     });
     const config = makeConfig(
       makeEnv(SecretObjSchema, {
-        scoring: { user: "adm", password: "top-secret-password" },
+        api: { user: "adm", password: "top-secret-password" },
       }),
       {
         file: "db.yaml",
         dirs: ["."],
-        stripPrefix: ".scoring",
-        keys: [".scoring"],
+        stripPrefix: ".api",
+        keys: [".api"],
       },
     );
 

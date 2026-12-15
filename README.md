@@ -215,34 +215,34 @@ Error: prod: required secret environment variable <DB_PASS> for field <db.pass> 
 
 ### Sharing one schema across apps (`stripPrefix`)
 
-When two apps use overlapping top-level keys (such as `database`), group them under a prefix in your shared schema, then use `stripPrefix` to remove that prefix in each generated file — e.g. `.scoring.database` becomes `database` in `scoring/db.yaml`:
+When two apps use overlapping top-level keys (such as `database`), group them under a prefix in your shared schema, then use `stripPrefix` to remove that prefix in each generated file — e.g. `.api.database` becomes `database` in `api/db.yaml`:
 
 ```ts
 export const config = makeConfig(
   env,
   {
-    project: "scoring",
+    project: "api",
     file: "db.yaml",
-    dirs: ["./scoring"],
-    stripPrefix: ".scoring",
-    keys: [".scoring.database", ".scoring.host"],
+    dirs: ["./api"],
+    stripPrefix: ".api",
+    keys: [".api.database", ".api.host"],
   },
   {
-    project: "workflow",
+    project: "worker",
     file: "db.yaml",
-    dirs: ["./workflow"],
-    stripPrefix: ".workflow",
-    keys: [".workflow.database"],
+    dirs: ["./worker"],
+    stripPrefix: ".worker",
+    keys: [".worker.database"],
   },
 );
 ```
 
-Produces `scoring/db.yaml` (and `workflow/db.yaml` with `database: "workflow_db"`):
+Produces `api/db.yaml` (and `worker/db.yaml` with `database: "worker_db"`):
 
 ```yaml
 # file generated on: 2026-12-12T08:00:00.000Z - do not edit all modification will be lost !
 
-database: "scoring_db"
+database: "api_db"
 host: "10.0.1.10"
 ```
 
