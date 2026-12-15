@@ -178,12 +178,15 @@ At deploy time, inject decrypted secrets in memory — prefer **diskless** proce
 # Zero-disk-write: inject into a child process in memory
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs exec prod --project api --allow-plaintext-secrets -- bun run start'
 
-# GitOps ConfigMap (no decryption keys needed) vs. imperative CI apply
+# GitOps ConfigMap + ExternalSecret (no decryption keys needed) vs. imperative CI apply
+bunx genenvs kubernetes prod --project api --only gitops --namespace prod --secret-store vault-backend
 bunx genenvs kubernetes prod --project api --only configmap --namespace prod
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs kubernetes prod --project api --namespace prod --allow-plaintext-secrets | kubectl apply -f -'
 
-# Or pass decrypted YAML over stdin / emit a JSON manifest / write files (add generated secret files to .gitignore!)
+# Or pass decrypted secrets over stdin (YAML, JSON, or .env) / emit a JSON manifest / write files (add generated secret files to .gitignore!)
 sops -d secrets.prod.enc.yaml | bunx genenvs generate prod --secrets-yaml - --allow-plaintext-secrets
+sops -d --output-type dotenv secrets.prod.enc.env | bunx genenvs exec prod --secrets-env - --allow-plaintext-secrets -- bun run start
+keepassxc-cli show -a Notes -q vault.kdbx 'MyApp/local' | bunx genenvs exec local --secrets-yaml - --allow-plaintext-secrets -- bun run start
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs manifest prod --allow-plaintext-secrets'
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs generate prod --allow-plaintext-secrets'
 ```
@@ -257,6 +260,8 @@ Schema `.describe(...)` annotations are emitted as comments across all file form
 | `genenvs check` | Validate all `*.env.ts` schemas, paths, and serializers | Never prints values; hides raw import error messages to avoid secret leaks (run `bun <env>.env.ts` locally for the full stack trace) |
 | `genenvs diff <left> <right>` | Print unified hunk diffs (`@@ ... @@`) across two envs | Redacts secrets as `[REDACTED]`; exits `0` when identical, `1` when different |
 | `genenvs diff <env> --disk` | Compare rendered output against committed files on disk (ignoring generated timestamp headers) | Redacts secret `.env` keys from disk before diffing; refuses secret-bearing non-`.env` files; exits `0` when in sync, `1` on drift or missing files |
+| `genenvs diff --all --disk` | Compare every environment against committed files on disk (skips `base.env.ts`; assumes per-env output paths) | Same secret-safe disk checks across all envs; exits `0` when all are in sync, `1` if any drifted |
+| `genenvs explain <env> <key>` | Trace a rendered ENV variable name or schema dot-path across projects and output files | Redacts secrets (`[REDACTED]`) and shows `Source env` (`set`/`unset`) without printing secret values |
 | `genenvs docs <env>` | Print variable documentation as a Markdown table (`--format md`), `.env.example` (`--format env-example`), or JSON Schema (`--format json-schema`) | Redacts secrets (`[REDACTED]` in Markdown, empty in `.env.example`, `writeOnly: true` with no `default` in JSON Schema) |
 | `genenvs secrets <env>` | List required secret environment variables (or verify availability with `--verify`) | Never prints secret values; `--verify` exits `1` listing all missing secrets |
 | `genenvs list` | List projects, files, and keys across `*.env.ts` (skips `base.env.ts`) | Hides raw import error messages; exits `1` on failure |
@@ -269,7 +274,7 @@ Schema `.describe(...)` annotations are emitted as comments across all file form
 | --- | --- | --- |
 | `genenvs generate <env>` | Write configured files (`--dry-run` previews without writing, `--watch` regenerates on `*.env.ts` changes) | Rejects marked secrets unless `--allow-plaintext-secrets` (`--dry-run` redacts) |
 | `genenvs manifest <env>` | Print deterministic JSON (`schemaVersion: 1`) on stdout | Redacts by default; requires `--allow-plaintext-secrets` for plaintext |
-| `genenvs kubernetes <env>` | Stream deterministic K8s `ConfigMap` / `Secret` YAML on stdout (`--only`, `--namespace`) | `--only configmap` needs no secret decryption; `Secret` emission requires `--allow-plaintext-secrets` |
+| `genenvs kubernetes <env>` | Stream deterministic K8s `ConfigMap` / `Secret` / `ExternalSecret` YAML on stdout (`--only`, `--namespace`) | `--only configmap`, `external-secret`, and `gitops` need no secret decryption; `Secret` emission requires `--allow-plaintext-secrets` |
 | `genenvs exec <env> -- <cmd...>` | Spawn `<command...>` with `.env` vars injected directly (no shell/files) | Requires `--allow-plaintext-secrets` when secret fields are selected; returns child exit code |
 
 Run `genenvs help` (or `genenvs --help`) for inline usage. Options with values also accept `--option=value` syntax. All other commands exit `0` on success and `1` on validation, secret-policy, path, or runtime error (`diff` also exits `1` when outputs differ).
@@ -279,21 +284,26 @@ Run `genenvs help` (or `genenvs --help`) for inline usage. Options with values a
 | Option | Commands | Description |
 | --- | --- | --- |
 | `--cwd <path>` | All | Working directory containing `*.env.ts` modules (default: `.`) |
-| `--project <names>` | `generate`, `check`, `diff`, `docs`, `secrets`, `manifest`, `kubernetes`, `exec`, `import` | Comma-separated or repeatable project filter (single project name with `import`) |
+| `--project <names>` | `generate`, `check`, `diff`, `explain`, `docs`, `secrets`, `manifest`, `kubernetes`, `exec`, `import` | Comma-separated or repeatable project filter (single project name with `import`) |
 | `--allow-plaintext-secrets` | `generate`, `manifest`, `kubernetes`, `exec` | Permit `secret: true` fields in generated or delivered output |
-| `--secrets-json <path\|->` | `generate`, `manifest`, `kubernetes`, `exec`, `secrets` | Load secret key/value pairs in memory from a JSON file or stdin (`-`) |
-| `--secrets-yaml <path\|->` | `generate`, `manifest`, `kubernetes`, `exec`, `secrets` | Load secret key/value pairs in memory from a YAML file or stdin (`-`) |
+| `--secrets-json <path\|->` | `generate`, `manifest`, `kubernetes`, `exec`, `secrets`, `explain` | Load secret key/value pairs in memory from a JSON file or stdin (`-`) |
+| `--secrets-yaml <path\|->` | `generate`, `manifest`, `kubernetes`, `exec`, `secrets`, `explain` | Load secret key/value pairs in memory from a YAML file or stdin (`-`) |
+| `--secrets-env <path\|->` | `generate`, `manifest`, `kubernetes`, `exec`, `secrets`, `explain` | Load secret key/value pairs in memory from a `.env` file or stdin (`-`) |
 | `--extract-secrets-yaml <path\|->` | `import` | Write detected secrets from a single imported `.env` as `0600` YAML or stdout (`-`) for piping into `sops` |
 | `--dry-run` | `generate`, `init`, `import` | Preview outputs without writing files |
-| `--disk` | `diff` | Compare rendered outputs against files on disk (supports `--rebase`, `--flat`, `--no-env-comments`) |
+| `--disk` | `diff` | Compare rendered outputs against files on disk (supports `--all`, `--rebase`, `--flat`, `--no-env-comments`) |
+| `--all` | `diff --disk` | Check every `<env>.env.ts` environment against disk (skips `base.env.ts`, takes no env argument) |
 | `--verify` | `secrets` | Verify required `sourceEnv` secrets are set and non-empty |
 | `--watch` | `generate` | Watch `*.env.ts` files and regenerate on changes |
 | `--format <type>` | `docs` | Output format: `md` (default), `env-example`, or `json-schema` |
 | `-v`, `--version` | Top-level | Print CLI version and exit |
 | `--rebase <path>` | `generate`, `diff --disk` | Write outputs under `<path>/.envs` instead of `--cwd` (or compare against `<path>/.envs` with `diff --disk`) |
 | `--flat` | `generate`, `diff --disk` | Write/compare all files directly under `<path>` with no subdirectories (requires `--rebase`) |
-| `--only <type>` | `kubernetes` | Filter generated K8s resources: `all` (default), `configmap`, or `secret` |
+| `--only <type>` | `kubernetes` | Filter generated K8s resources: `all` (default), `configmap`, `secret`, `external-secret`, or `gitops` (`ConfigMap` + `ExternalSecret`) |
 | `--namespace <name>` | `kubernetes` | Set `metadata.namespace` on generated Kubernetes resources |
+| `--secret-store <name>` | `kubernetes --only external-secret\|gitops` | `SecretStore` / `ClusterSecretStore` name (default: `default`) |
+| `--secret-store-kind <kind>` | `kubernetes --only external-secret\|gitops` | Store kind: `ClusterSecretStore` (default) or `SecretStore` |
+| `--remote-key-prefix <prefix>` | `kubernetes --only external-secret\|gitops` | Override `remoteRef.key` prefix (default: `<env>/<project>`) |
 | `--no-env-comments` | `generate`, `diff --disk` | Omit generated file headers across all formats (and field comments in `.env` outputs) |
 
 ## Programmatic API
@@ -360,7 +370,7 @@ api env /virtual/output/api/.env
 
 ## Guides
 
-- [Secrets with `sops` + `age`](https://github.com/pleclech/genenvs/blob/main/docs/secrets-with-sops.md) — Step-by-step Age key setup, `.sops.yaml`, secret migration via `import --extract-secrets-yaml`, in-memory decryption, team local overrides (`local.env.ts` + `local.override.env.ts`), and key rotation.
+- [Secrets with `sops` + `age`](https://github.com/pleclech/genenvs/blob/main/docs/secrets-with-sops.md) — Step-by-step Age key setup, `.sops.yaml`, secret migration via `import --extract-secrets-yaml`, in-memory decryption, team local overrides (`local.env.ts` + `local.override.env.ts`), KeePassXC (`keepassxc-cli`), piping from any secret manager (Vault, AWS Secrets Manager, 1Password, Bitwarden), and key rotation.
 - [Delivery Adapters](https://github.com/pleclech/genenvs/blob/main/docs/delivery-adapters.md) — Production patterns for Docker/systemd (`exec`), Kubernetes (`kubernetes`), Ansible RAM-backed extra-vars (`renderEnv` + `/dev/shm`), and static files (`generate`).
 
 ## Development

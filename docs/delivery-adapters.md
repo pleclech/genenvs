@@ -20,12 +20,13 @@ sops exec-env secrets.prod.enc.yaml \
 
 ### Pattern A: GitOps with External Secrets Operator / Vault / CSI (Recommended)
 
-In GitOps clusters, keep secret values completely out of your config pipeline: `genenvs` emits only the `ConfigMap`, while `renderEnv()` provides `sourceEnv` metadata so you can generate a matching `ExternalSecret` resource pointing at your secret store.
+In GitOps clusters, keep secret values completely out of your config pipeline: `genenvs` emits the `ConfigMap` (`--only configmap`), a matching `ExternalSecret` (`--only external-secret`), or both together in one secret-free stream (`--only gitops`) directly from your schema's `secretEnv(...)` metadata, with **no decryption keys** or `--allow-plaintext-secrets` needed:
 
-1. Emit the clean `ConfigMap` (no decryption keys or `--allow-plaintext-secrets` needed, even when `secretEnv(...)` variables are unset):
+1. Emit both `ConfigMap` and `ExternalSecret` together with `--only gitops` (or split them individually with `--only configmap` and `--only external-secret`, setting `--secret-store`, `--secret-store-kind`, and optional `--remote-key-prefix`):
 
 ```bash
-bunx genenvs kubernetes prod --project api --only configmap --namespace prod
+bunx genenvs kubernetes prod --project api --only gitops \
+  --namespace prod --secret-store vault-backend --remote-key-prefix prod/api
 ```
 
 Output:
@@ -39,69 +40,25 @@ metadata:
 data:
   DB_HOST: "10.0.1.10"
   ENV: "prod"
-```
-
-2. Generate the matching `ExternalSecret` from `renderEnv(..., { secrets: "redact" })` using `variable.secret` and `variable.sourceEnv` (populated automatically by `secretEnv(name)` or `.configure({ secret: true, sourceEnv: name })`):
-
-```ts
-import { renderEnv } from "@atoc/genenvs";
-import { config } from "./prod.env";
-
-const artifacts = renderEnv(config, {
-  generatedAt: new Date(0),
-  outputRoot: "/virtual/output",
-  projects: ["api"],
-  secrets: "redact",
-});
-
-const secretVars = new Map(
-  artifacts
-    .flatMap((artifact) => artifact.variables ?? [])
-    .filter(
-      (variable): variable is typeof variable & { sourceEnv: string } =>
-        variable.secret && Boolean(variable.sourceEnv),
-    )
-    .map((variable) => [variable.name, variable]),
-);
-
-const dataEntries = Array.from(secretVars.values()).map((variable) => ({
-  secretKey: variable.name,
-  remoteRef: { key: `prod/api/${variable.sourceEnv}` },
-}));
-
-const externalSecret = {
-  apiVersion: "external-secrets.io/v1",
-  kind: "ExternalSecret",
-  metadata: { name: "genenvs-api-prod-secrets", namespace: "prod" },
-  spec: {
-    secretStoreRef: { name: "vault-backend", kind: "ClusterSecretStore" },
-    target: { name: "genenvs-api-prod-secrets" },
-    data: dataEntries,
-  },
-};
-
-console.log(Bun.YAML.stringify(externalSecret, null, 2));
-```
-
-Output:
-
-```yaml
-apiVersion: external-secrets.io/v1
-kind: ExternalSecret
+---
+apiVersion: "external-secrets.io/v1"
+kind: "ExternalSecret"
 metadata:
-  name: genenvs-api-prod-secrets
-  namespace: prod
+  name: "genenvs-api-prod-secrets"
+  namespace: "prod"
 spec:
   secretStoreRef:
-    name: vault-backend
-    kind: ClusterSecretStore
+    name: "vault-backend"
+    kind: "ClusterSecretStore"
   target:
-    name: genenvs-api-prod-secrets
+    name: "genenvs-api-prod-secrets"
   data:
-    - secretKey: DB_PASS
+    - secretKey: "DB_PASS"
       remoteRef:
-        key: prod/api/DB_PASS
+        key: "prod/api/DB_PASS"
 ```
+
+*(If you need custom `ExternalSecret` template fields or multiple stores per resource, `renderEnv(..., { secrets: "redact" })` also exposes `variable.secret` and `variable.sourceEnv` programmatically.)*
 
 ### Pattern B: GitOps with Sealed Secrets (`kubeseal`)
 

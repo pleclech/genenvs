@@ -180,3 +180,45 @@ sops updatekeys secrets.prod.enc.yaml
 ```
 
 To **revoke** a key, remove its `age1...` public key from `.sops.yaml`, run `sops updatekeys` as above, and rotate the secret values inside each `secrets.*.enc.yaml` via `sops secrets.<env>.enc.yaml`.
+
+## 9. Alternative: Using KeePassXC (`keepassxc-cli`)
+
+If a team prefers GUI or hardware-key secret management for local development, `genenvs` can consume KeePassXC entries directly via `--secrets-yaml -` without writing secrets to disk or adding `.kdbx` support to `genenvs`:
+
+1. Store an environment's `KEY: value` YAML pairs in a KeePassXC entry's **Notes** field (for example under `MyApp/local` or `MyApp/prod`). If you are migrating from an existing `.env`, run `bunx genenvs import .env --extract-secrets-yaml -` to produce ready-to-paste `KEY: value` YAML on stdout.
+2. Pipe the entry into `genenvs` at runtime (`keepassxc-cli` prompts for your master password on `/dev/tty`, leaving stdout as clean YAML; add `-k /path/to/keyfile` or `--yubikey <slot>` when needed):
+
+```bash
+# Zero-disk-write runtime injection
+keepassxc-cli show -a Notes -q vault.kdbx 'MyApp/local' \
+  | bunx genenvs exec local --secrets-yaml - --allow-plaintext-secrets -- bun run start
+
+# Or generate local files / verify all required secrets exist
+keepassxc-cli show -a Notes -q vault.kdbx 'MyApp/local' \
+  | bunx genenvs generate local --secrets-yaml - --allow-plaintext-secrets
+keepassxc-cli show -a Notes -q vault.kdbx 'MyApp/prod' \
+  | bunx genenvs secrets prod --secrets-yaml - --verify
+```
+
+For a single secret field, pass it via `process.env` directly:
+
+```bash
+DB_PASS="$(keepassxc-cli show -a Password -q vault.kdbx 'MyApp/DB')" \
+  bunx genenvs exec local --allow-plaintext-secrets -- bun run start
+```
+
+KeePassXC works well for human-managed local/dev team vaults, while `sops` + `age` remains preferable for Git-tracked PR diffs and CI/CD pipelines.
+
+## 10. Piping from Any Secret Manager
+
+Because `--secrets-json -`, `--secrets-yaml -`, and `--secrets-env -` read decrypted `KEY/value` payloads over stdin in memory, `genenvs` composes directly with any external secret manager without extra plugins or SDKs:
+
+| Secret Store | Pipe Command |
+| --- | --- |
+| `sops` (YAML) | `sops -d secrets.prod.enc.yaml \| bunx genenvs exec prod --secrets-yaml - --allow-plaintext-secrets -- bun run start` |
+| `sops` (dotenv) | `sops -d --output-type dotenv secrets.prod.enc.env \| bunx genenvs exec prod --secrets-env - --allow-plaintext-secrets -- bun run start` |
+| HashiCorp Vault | `vault kv get -format=json secret/prod/api \| jq -c .data.data \| bunx genenvs exec prod --secrets-json - --allow-plaintext-secrets -- bun run start` |
+| AWS Secrets Manager | `aws secretsmanager get-secret-value --secret-id prod/api --query SecretString --output text \| bunx genenvs exec prod --secrets-json - --allow-plaintext-secrets -- bun run start` |
+| 1Password (`op`) | `op inject -i secrets.prod.tpl \| bunx genenvs exec prod --secrets-env - --allow-plaintext-secrets -- bun run start` |
+| Bitwarden (`bw`) | `bw get notes "prod-api-secrets" \| bunx genenvs exec prod --secrets-yaml - --allow-plaintext-secrets -- bun run start` |
+| KeePassXC | `keepassxc-cli show -a Notes -q vault.kdbx 'MyApp/local' \| bunx genenvs exec local --secrets-yaml - --allow-plaintext-secrets -- bun run start` |

@@ -4,6 +4,21 @@ All notable changes to `@atoc/genenvs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.4.0]
+
+### Added
+- `--secrets-env <path|->` option on `generate`, `manifest`, `kubernetes`, `exec`, `secrets`, and `explain` to load `.env` secret overlays in memory from files or stdin (`-`).
+- Kubernetes `ExternalSecret` (`--only external-secret`) and combined GitOps `ConfigMap` + `ExternalSecret` (`--only gitops`) output on `genenvs kubernetes` with `--secret-store`, `--secret-store-kind` (`ClusterSecretStore` | `SecretStore`), and `--remote-key-prefix`, requiring no secret decryption or `--allow-plaintext-secrets`.
+- `genenvs diff --all --disk` to check every non-base environment against committed files on disk in one CI command.
+- `genenvs explain <env> <key>` to trace rendered `.env` variable names and schema dot-paths across projects and output formats with schema↔ENV cross-linking, per-target value/description reporting, secret redaction, and `--secrets-*` availability checks.
+
+### Fixed
+- Stripped leading UTF-8 BOM (`\uFEFF`) in `parseDotEnv` and `loadSecretsInput` (`json`, `yaml`, `env`).
+- Validated `--secret-store` as RFC 1123 DNS subdomains (allowing dots up to 253 characters) and rejected ASCII control characters in `--remote-key-prefix`.
+
+### Documentation
+- Added KeePassXC (`keepassxc-cli`) and "Piping from Any Secret Manager" recipes (`sops`, HashiCorp Vault, AWS Secrets Manager, 1Password `op`, Bitwarden `bw`, KeePassXC) in `docs/secrets-with-sops.md`, updated Pattern A (`--only gitops`) in `docs/delivery-adapters.md`, and synced `README.md`.
+
 ## [2.3.0]
 
 ### Added

@@ -4,11 +4,16 @@ import path from "node:path";
 import { Glob } from "bun";
 import { printDiffContent, printUnifiedHunkDiff } from "./diff";
 import { escapeCommentControlCharacters, quoteEnvString } from "./env";
-import { runImport } from "./import";
+import { parseDotEnv, runImport } from "./import";
 import { runInit } from "./init";
 import { generateEnv, renderEnv, validateDestinationPath } from "./render";
 import { getSchemaDescriptions } from "./schema";
-import { getSecretValue, isMissingSecret, setSecretOverrides } from "./secrets";
+import {
+  getSecretValue,
+  hasMissingSecret,
+  isMissingSecret,
+  setSecretOverrides,
+} from "./secrets";
 import type {
   ExportEnv,
   ExportEnvSchema,
@@ -18,7 +23,7 @@ import type {
 } from "./types";
 import { serializeYamlObject } from "./yaml";
 
-export const VERSION = "2.3.0";
+export const VERSION = "2.4.0";
 
 const INITIAL_SCRIPT_PATH =
   process.argv[1] && !process.argv[1].startsWith("/$bunfs/")
@@ -145,19 +150,31 @@ export async function generateEnvByName(
   });
 }
 
-type KubernetesResourceFilter = "all" | "configmap" | "secret";
+type KubernetesResourceFilter =
+  | "all"
+  | "configmap"
+  | "secret"
+  | "external-secret"
+  | "gitops";
+type KubernetesSecretStoreKind = "ClusterSecretStore" | "SecretStore";
 type DocsFormat = "md" | "env-example" | "json-schema";
 
 const KUBERNETES_NAMESPACE_PATTERN = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
+const KUBERNETES_SUBDOMAIN_PATTERN =
+  /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
 const VALUE_OPTIONS = new Set([
   "--cwd",
   "--project",
   "--rebase",
   "--only",
   "--namespace",
+  "--secret-store",
+  "--secret-store-kind",
+  "--remote-key-prefix",
   "--format",
   "--secrets-json",
   "--secrets-yaml",
+  "--secrets-env",
   "--extract-secrets-yaml",
 ]);
 
@@ -165,6 +182,7 @@ type CliOptions = {
   allowPlaintextSecrets: boolean;
   dryRun: boolean;
   disk: boolean;
+  all: boolean;
   verify: boolean;
   watch: boolean;
   cwd: string;
@@ -174,9 +192,13 @@ type CliOptions = {
   flat: boolean;
   only?: KubernetesResourceFilter;
   namespace?: string;
+  secretStore?: string;
+  secretStoreKind?: KubernetesSecretStoreKind;
+  remoteKeyPrefix?: string;
   format?: DocsFormat;
   secretsJson?: string;
   secretsYaml?: string;
+  secretsEnv?: string;
   extractSecretsYaml?: string;
 };
 
@@ -196,6 +218,12 @@ type CliCommand =
     }
   | { name: "check"; description: string; options: CliOptions; args: string[] }
   | { name: "diff"; description: string; options: CliOptions; args: string[] }
+  | {
+      name: "explain";
+      description: string;
+      options: CliOptions;
+      args: string[];
+    }
   | { name: "docs"; description: string; options: CliOptions; args: string[] }
   | {
       name: "secrets";
@@ -383,9 +411,12 @@ async function printKubernetesResources(
   allowPlaintextSecrets: boolean,
   only: KubernetesResourceFilter = "all",
   namespace?: string,
+  secretStore = "default",
+  secretStoreKind: KubernetesSecretStoreKind = "ClusterSecretStore",
+  remoteKeyPrefix?: string,
 ): Promise<void> {
   const secretsPolicy: SecretRenderPolicy =
-    only === "configmap"
+    only === "configmap" || only === "external-secret" || only === "gitops"
       ? "redact"
       : allowPlaintextSecrets
         ? "include"
@@ -398,12 +429,16 @@ async function printKubernetesResources(
   );
   const resources: unknown[] = [];
   const resourceNames = new Set<string>();
+  const normalizedPrefix = remoteKeyPrefix
+    ? remoteKeyPrefix.replace(/\/+$/, "")
+    : undefined;
 
   for (const [project, variables] of Array.from(
     variablesByProject.entries(),
   ).sort(([left], [right]) => left.localeCompare(right))) {
     const publicData = Object.create(null) as Record<string, string>;
     const secretData = Object.create(null) as Record<string, string>;
+    const secretVariables: RenderedEnvVariable[] = [];
     for (const variable of Array.from(variables.values()).sort((left, right) =>
       left.name.localeCompare(right.name),
     )) {
@@ -412,12 +447,20 @@ async function printKubernetesResources(
           `${envName}: ENV key <${variable.name}> is not valid for Kubernetes`,
         );
       }
-      (variable.secret ? secretData : publicData)[variable.name] =
-        variable.value;
+      if (variable.secret) {
+        secretData[variable.name] = variable.value;
+        secretVariables.push(variable);
+      } else {
+        publicData[variable.name] = variable.value;
+      }
     }
 
     const name = kubernetesResourceName(project, envName);
-    if (only !== "secret" && Object.keys(publicData).length > 0) {
+    if (
+      only !== "secret" &&
+      only !== "external-secret" &&
+      Object.keys(publicData).length > 0
+    ) {
       if (resourceNames.has(name)) {
         throw new Error(
           `${envName}: multiple resources resolve to Kubernetes name <${name}>`,
@@ -431,7 +474,45 @@ async function printKubernetesResources(
         data: publicData,
       });
     }
-    if (only !== "configmap" && Object.keys(secretData).length > 0) {
+    if (
+      (only === "external-secret" || only === "gitops") &&
+      secretVariables.length > 0
+    ) {
+      const secretName = `${name.slice(0, 55).replace(/-+$/g, "")}-secrets`;
+      if (resourceNames.has(secretName)) {
+        throw new Error(
+          `${envName}: multiple resources resolve to Kubernetes name <${secretName}>`,
+        );
+      }
+      resourceNames.add(secretName);
+      resources.push({
+        apiVersion: "external-secrets.io/v1",
+        kind: "ExternalSecret",
+        metadata: namespace
+          ? { name: secretName, namespace }
+          : { name: secretName },
+        spec: {
+          secretStoreRef: {
+            name: secretStore,
+            kind: secretStoreKind,
+          },
+          target: {
+            name: secretName,
+          },
+          data: secretVariables.map((variable) => ({
+            secretKey: variable.name,
+            remoteRef: {
+              key: normalizedPrefix
+                ? `${normalizedPrefix}/${variable.sourceEnv ?? variable.name}`
+                : `${envName}/${project}/${variable.sourceEnv ?? variable.name}`,
+            },
+          })),
+        },
+      });
+    } else if (
+      (only === "all" || only === "secret") &&
+      Object.keys(secretData).length > 0
+    ) {
       const secretName = `${name.slice(0, 55).replace(/-+$/g, "")}-secrets`;
       if (resourceNames.has(secretName)) {
         throw new Error(
@@ -453,7 +534,17 @@ async function printKubernetesResources(
 
   if (resources.length === 0) {
     throw new Error(
-      `${envName}: selected projects do not define any Kubernetes ${only === "configmap" ? "ConfigMap " : only === "secret" ? "Secret " : ""}resources`,
+      `${envName}: selected projects do not define any Kubernetes ${
+        only === "configmap"
+          ? "ConfigMap "
+          : only === "secret"
+            ? "Secret "
+            : only === "external-secret"
+              ? "ExternalSecret "
+              : only === "gitops"
+                ? "ConfigMap or ExternalSecret "
+                : ""
+      }resources`,
     );
   }
 
@@ -682,6 +773,466 @@ async function diffEnvironmentAgainstDisk(
   return preparedDiffs.length > 0;
 }
 
+async function scanEnvironmentNames(
+  baseDir: string,
+  includeBase: boolean,
+): Promise<string[]> {
+  const glob = new Glob("*.env.ts");
+  const environmentNames: string[] = [];
+  for await (const file of glob.scan(baseDir)) {
+    const envName = file.replace(/\.env\.ts$/, "");
+    if (!includeBase && envName === "base") continue;
+    environmentNames.push(envName);
+  }
+  environmentNames.sort((left, right) => left.localeCompare(right));
+  return environmentNames;
+}
+
+async function diffAllEnvironmentsAgainstDisk(
+  baseDir: string,
+  outputRoot: string,
+  projects?: readonly string[],
+  noEnvComments = false,
+  flat = false,
+): Promise<boolean> {
+  const environmentNames = await scanEnvironmentNames(baseDir, false);
+  if (environmentNames.length === 0) {
+    throw new Error(`No environment files found in ${baseDir}`);
+  }
+
+  let anyDrifted = false;
+  for (const envName of environmentNames) {
+    const drifted = await diffEnvironmentAgainstDisk(
+      envName,
+      baseDir,
+      outputRoot,
+      projects,
+      noEnvComments,
+      flat,
+    );
+    if (drifted) {
+      anyDrifted = true;
+    }
+  }
+  return anyDrifted;
+}
+
+function readDotPathValue(
+  root: unknown,
+  dotPath: string,
+): { found: boolean; value: unknown } {
+  if (!dotPath) return { found: false, value: undefined };
+  const segments = dotPath.split(".");
+  let current: unknown = root;
+  for (const segment of segments) {
+    if (
+      ["__proto__", "constructor", "prototype", "$schema"].includes(segment) ||
+      current === null ||
+      typeof current !== "object" ||
+      !Object.hasOwn(current, segment)
+    ) {
+      return { found: false, value: undefined };
+    }
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return { found: true, value: current };
+}
+
+function formatSafeExplainValue(value: unknown): string {
+  if (hasMissingSecret(value)) return "[REDACTED]";
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
+  }
+  if (typeof value === "string") return value;
+  if (
+    typeof value === "number" ||
+    typeof value === "boolean" ||
+    typeof value === "bigint"
+  ) {
+    return String(value);
+  }
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  try {
+    return JSON.stringify(value) ?? "[unserializable]";
+  } catch {
+    return "[unserializable]";
+  }
+}
+
+function schemaPathToEnvName(
+  schemaPath: string,
+  stripPrefix?: string,
+  prefix?: string,
+): string {
+  const pathSegments = schemaPath.split(".");
+  const stripSegments = stripPrefix
+    ? stripPrefix.replace(/^\.+/, "").split(".").filter(Boolean)
+    : undefined;
+  const effectiveSegments =
+    stripSegments &&
+    stripSegments.length > 0 &&
+    pathSegments.length > stripSegments.length &&
+    stripSegments.every((seg, idx) => pathSegments[idx] === seg)
+      ? pathSegments.slice(stripSegments.length)
+      : pathSegments;
+  return `${prefix ? `${prefix}_` : ""}${effectiveSegments.join("_")}`.toUpperCase();
+}
+
+function collectLeafDotPaths(
+  value: unknown,
+  parentPath = "",
+  out: string[] = [],
+  seen: Set<object> = new Set(),
+): string[] {
+  if (
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    !(value instanceof Date)
+  ) {
+    if (seen.has(value)) return out;
+    const entries = Object.entries(value).filter(
+      ([key]) =>
+        !["__proto__", "constructor", "prototype", "$schema"].includes(key),
+    );
+    if (entries.length > 0) {
+      seen.add(value);
+      try {
+        for (const [key, child] of entries) {
+          const nextPath = parentPath ? `${parentPath}.${key}` : key;
+          collectLeafDotPaths(child, nextPath, out, seen);
+        }
+      } finally {
+        seen.delete(value);
+      }
+      return out;
+    }
+  }
+  if (parentPath) {
+    out.push(parentPath);
+  }
+  return out;
+}
+
+function formatSecretSourceStatus(sourceEnv: string): string {
+  const secretValue = getSecretValue(sourceEnv);
+  const status =
+    secretValue !== undefined && secretValue !== "" ? "set" : "unset";
+  return `${sourceEnv} (${status})`;
+}
+
+async function explainEnvironmentKey(
+  envName: string,
+  query: string,
+  baseDir: string,
+  projects?: readonly string[],
+): Promise<void> {
+  const loaded = await loadEnvironmentForCli(envName, baseDir);
+  let renderedFiles: ReturnType<typeof renderEnv>;
+  try {
+    renderedFiles = renderEnv(loaded.config, {
+      fileIndent: "  ",
+      generatedAt: new Date(0),
+      noEnvComments: true,
+      outputRoot: baseDir,
+      projects,
+      secrets: "redact",
+      sourceModulePath: loaded.modulePath,
+    });
+  } catch (error) {
+    throw new Error(
+      `${envName}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  const renderedByPath = new Map<string, (typeof renderedFiles)[number]>();
+  for (const artifact of renderedFiles) {
+    renderedByPath.set(path.resolve(artifact.path), artifact);
+  }
+
+  const envMatches: Array<{
+    project: string;
+    relPath: string;
+    value: string;
+    secret: boolean;
+    sourceEnv?: string;
+    description?: string;
+    schemaPath?: string;
+  }> = [];
+
+  const descriptions = getSchemaDescriptions(loaded.config.env.$schema);
+  const cleanQuery = query.replace(/^\.+/, "");
+  const leafDotPaths = collectLeafDotPaths(loaded.config.env);
+  const projectFilter =
+    projects && projects.length > 0 ? new Set(projects) : null;
+
+  const matchedExportEntriesByPath = new Map<
+    string,
+    { stripPrefix?: string; prefix?: string; cleanKeys: string[] }
+  >();
+  for (const exportEntry of loaded.config.paths) {
+    const project = exportEntry.project ?? "default";
+    if (projectFilter && !projectFilter.has(project)) continue;
+    const cleanKeys = exportEntry.keys.map((rawKey) =>
+      rawKey.replace(/^\.+/, ""),
+    );
+    const fileNames = [exportEntry.file, ...(exportEntry.files ?? [])];
+    for (const dir of exportEntry.dirs) {
+      for (const fileName of fileNames) {
+        const absPath = path.resolve(baseDir, dir, fileName);
+        if (!matchedExportEntriesByPath.has(absPath)) {
+          matchedExportEntriesByPath.set(absPath, {
+            stripPrefix: exportEntry.stripPrefix,
+            prefix: exportEntry.prefix,
+            cleanKeys,
+          });
+        }
+      }
+    }
+  }
+
+  for (const artifact of renderedFiles) {
+    if (artifact.format !== "env") continue;
+    const relPath = path
+      .relative(baseDir, artifact.path)
+      .split(path.sep)
+      .join("/");
+    const entryMeta = matchedExportEntriesByPath.get(
+      path.resolve(artifact.path),
+    );
+    for (const variable of artifact.variables ?? []) {
+      if (variable.name === query) {
+        const resolvedSchemaPath = entryMeta
+          ? leafDotPaths.find(
+              (leafPath) =>
+                entryMeta.cleanKeys.some(
+                  (cleanKey) =>
+                    leafPath === cleanKey ||
+                    leafPath.startsWith(`${cleanKey}.`),
+                ) &&
+                schemaPathToEnvName(
+                  leafPath,
+                  entryMeta.stripPrefix,
+                  entryMeta.prefix,
+                ) === variable.name,
+            )
+          : undefined;
+        envMatches.push({
+          project: artifact.project,
+          relPath,
+          value: variable.secret ? "[REDACTED]" : variable.value,
+          secret: variable.secret,
+          sourceEnv: variable.sourceEnv,
+          description: variable.description,
+          schemaPath: resolvedSchemaPath,
+        });
+      }
+    }
+  }
+
+  const schemaMeta = Object.hasOwn(descriptions, cleanQuery)
+    ? descriptions[cleanQuery]
+    : undefined;
+  const dotLookup = readDotPathValue(loaded.config.env, cleanQuery);
+
+  let isSecretPath = Boolean(schemaMeta?.secret);
+  let inheritedSourceEnv = schemaMeta?.sourceEnv;
+  if (!isSecretPath && cleanQuery) {
+    const parts = cleanQuery.split(".");
+    for (let i = parts.length; i >= 1; i--) {
+      const candidate = parts.slice(0, i).join(".");
+      const candidateMeta = Object.hasOwn(descriptions, candidate)
+        ? descriptions[candidate]
+        : undefined;
+      if (candidateMeta?.secret) {
+        isSecretPath = true;
+        if (!inheritedSourceEnv) inheritedSourceEnv = candidateMeta.sourceEnv;
+        break;
+      }
+    }
+  }
+  const hasSecretDescendant =
+    cleanQuery.length > 0 &&
+    Object.entries(descriptions).some(
+      ([descPath, meta]) =>
+        meta.secret &&
+        (descPath === cleanQuery || descPath.startsWith(`${cleanQuery}.`)),
+    );
+
+  const schemaMatched = Boolean(schemaMeta) || dotLookup.found;
+  const schemaTargets: Array<{
+    project: string;
+    relPath: string;
+    format: string;
+    envVarName?: string;
+  }> = [];
+
+  if (schemaMatched) {
+    const seenTargetPaths = new Set<string>();
+    for (const exportEntry of loaded.config.paths) {
+      const project = exportEntry.project ?? "default";
+      if (projectFilter && !projectFilter.has(project)) continue;
+      const keyMatches = exportEntry.keys.some((rawKey) => {
+        const cleanKey = rawKey.replace(/^\.+/, "");
+        return (
+          cleanQuery === cleanKey ||
+          cleanQuery.startsWith(`${cleanKey}.`) ||
+          cleanKey.startsWith(`${cleanQuery}.`)
+        );
+      });
+      if (!keyMatches) continue;
+
+      const fileNames = [exportEntry.file, ...(exportEntry.files ?? [])];
+      for (const dir of exportEntry.dirs) {
+        for (const fileName of fileNames) {
+          const absPath = path.resolve(baseDir, dir, fileName);
+          if (seenTargetPaths.has(absPath)) continue;
+          const artifact = renderedByPath.get(absPath);
+          if (!artifact) continue;
+          seenTargetPaths.add(absPath);
+          let envVarName: string | undefined;
+          if (artifact.format === "env") {
+            const candidateEnvName = schemaPathToEnvName(
+              cleanQuery,
+              exportEntry.stripPrefix,
+              exportEntry.prefix,
+            );
+            if (
+              artifact.variables?.some(
+                (variable) => variable.name === candidateEnvName,
+              )
+            ) {
+              envVarName = candidateEnvName;
+            }
+          }
+          schemaTargets.push({
+            project: artifact.project,
+            relPath: path
+              .relative(baseDir, artifact.path)
+              .split(path.sep)
+              .join("/"),
+            format: artifact.format,
+            envVarName,
+          });
+        }
+      }
+    }
+    schemaTargets.sort((left, right) =>
+      `${left.project}:${left.relPath}`.localeCompare(
+        `${right.project}:${right.relPath}`,
+      ),
+    );
+  }
+
+  if (envMatches.length === 0 && !schemaMatched) {
+    throw new Error(
+      `${envName}: key <${query}> not found in schema or selected projects`,
+    );
+  }
+
+  console.log(`Environment: ${envName}`);
+  console.log(`Query:       ${query}`);
+
+  if (envMatches.length > 0) {
+    envMatches.sort((left, right) =>
+      `${left.project}:${left.relPath}`.localeCompare(
+        `${right.project}:${right.relPath}`,
+      ),
+    );
+    const first = envMatches[0];
+    const uniformTargetValues = envMatches.every(
+      (match) =>
+        match.value === first.value &&
+        match.secret === first.secret &&
+        match.sourceEnv === first.sourceEnv &&
+        match.description === first.description,
+    );
+    const resolvedSchemaPaths = Array.from(
+      new Set(
+        envMatches
+          .map((match) => match.schemaPath)
+          .filter((item): item is string => Boolean(item)),
+      ),
+    ).sort();
+
+    console.log(`Env var:     ${query}`);
+    if (uniformTargetValues) {
+      console.log(`Value:       ${first.value}`);
+      console.log(`Secret:      ${first.secret ? "yes" : "no"}`);
+      if (first.sourceEnv) {
+        console.log(
+          `Source env:  ${formatSecretSourceStatus(first.sourceEnv)}`,
+        );
+      }
+      if (first.description) {
+        console.log(`Description: ${first.description}`);
+      }
+    } else {
+      console.log("Value:       (varies by target)");
+    }
+    if (!schemaMatched && resolvedSchemaPaths.length > 0) {
+      console.log(`Schema path: ${resolvedSchemaPaths.join(", ")}`);
+    }
+    console.log("Targets:");
+    for (const match of envMatches) {
+      const details: string[] = ["env"];
+      if (match.schemaPath) details.push(`schema: ${match.schemaPath}`);
+      if (!uniformTargetValues) {
+        details.push(`value: ${match.value}`);
+        details.push(`secret: ${match.secret ? "yes" : "no"}`);
+        if (match.sourceEnv) {
+          details.push(
+            `sourceEnv: ${formatSecretSourceStatus(match.sourceEnv)}`,
+          );
+        }
+        if (match.description) {
+          details.push(`description: ${match.description}`);
+        }
+      }
+      console.log(
+        `  - ${match.project}: ${match.relPath} (${details.join(", ")})`,
+      );
+    }
+  }
+
+  if (schemaMatched) {
+    const schemaSecret =
+      isSecretPath || hasSecretDescendant || hasMissingSecret(dotLookup.value);
+    const valueDisplay = schemaSecret
+      ? "[REDACTED]"
+      : dotLookup.found
+        ? formatSafeExplainValue(dotLookup.value)
+        : "(schema node)";
+    console.log(`Schema path: ${cleanQuery}`);
+    if (envMatches.length === 0) {
+      console.log(`Value:       ${valueDisplay}`);
+      console.log(`Secret:      ${schemaSecret ? "yes" : "no"}`);
+      if (inheritedSourceEnv) {
+        console.log(
+          `Source env:  ${formatSecretSourceStatus(inheritedSourceEnv)}`,
+        );
+      }
+      if (schemaMeta?.description) {
+        console.log(`Description: ${schemaMeta.description}`);
+      }
+    }
+    if (schemaTargets.length > 0) {
+      console.log(envMatches.length > 0 ? "Schema targets:" : "Targets:");
+      for (const target of schemaTargets) {
+        const formatDetail = target.envVarName
+          ? `${target.format}, var: ${target.envVarName}`
+          : target.format;
+        console.log(
+          `  - ${target.project}: ${target.relPath} (${formatDetail})`,
+        );
+      }
+    } else if (envMatches.length === 0) {
+      console.log("Targets:     (not exported in selected projects)");
+    }
+  }
+}
+
 function escapeMarkdownCell(value: string): string {
   return value
     .replace(/\\/g, "\\\\")
@@ -882,7 +1433,7 @@ async function printEnvironmentDocs(
 }
 
 async function loadSecretsInput(
-  kind: "json" | "yaml",
+  kind: "json" | "yaml" | "env",
   source: string,
 ): Promise<Map<string, string>> {
   let rawText: string;
@@ -890,6 +1441,23 @@ async function loadSecretsInput(
     rawText = await new Response(Bun.stdin.stream()).text();
   } else {
     rawText = await readFile(path.resolve(source), "utf8");
+  }
+  if (rawText.startsWith("\uFEFF")) {
+    rawText = rawText.slice(1);
+  }
+
+  if (kind === "env") {
+    let entries: ReturnType<typeof parseDotEnv>;
+    try {
+      entries = parseDotEnv(rawText);
+    } catch {
+      throw new Error("failed to parse ENV secrets input");
+    }
+    const secrets = new Map<string, string>();
+    for (const entry of entries) {
+      secrets.set(entry.key, entry.value);
+    }
+    return secrets;
   }
 
   let parsed: unknown;
@@ -1227,12 +1795,7 @@ async function checkEnvironments(
   baseDir: string,
   projects?: readonly string[],
 ): Promise<void> {
-  const glob = new Glob("*.env.ts");
-  const environmentNames: string[] = [];
-  for await (const file of glob.scan(baseDir)) {
-    environmentNames.push(file.replace(/\.env\.ts$/, ""));
-  }
-  environmentNames.sort((a, b) => a.localeCompare(b));
+  const environmentNames = await scanEnvironmentNames(baseDir, true);
 
   if (environmentNames.length === 0) {
     throw new Error(`No environment files found in ${baseDir}`);
@@ -1267,14 +1830,7 @@ async function checkEnvironments(
 }
 
 async function printProjects(baseDir: string) {
-  const glob = new Glob("*.env.ts");
-  const environmentNames: string[] = [];
-  for await (const file of glob.scan(baseDir)) {
-    const envName = file.replace(/\.env\.ts$/, "");
-    if (envName === "base") continue;
-    environmentNames.push(envName);
-  }
-  environmentNames.sort((a, b) => a.localeCompare(b));
+  const environmentNames = await scanEnvironmentNames(baseDir, false);
 
   const projects = Object.create(null) as Record<
     string,
@@ -1333,10 +1889,13 @@ Commands:
   check                  Validate all environment configurations
   diff <left> <right>    Compare two environments with secrets redacted
   diff <env-name> --disk Compare an environment against committed files on disk
+  diff --all --disk      Compare all environments against committed files on disk
+  explain <env-name> <key>
+                         Trace a rendered ENV key or schema dot-path across projects
   docs <env-name>        Print environment variable documentation (Markdown, .env.example, or JSON Schema)
   secrets <env-name>     List or verify required secret environment variables
   manifest <env-name>    Print a deterministic JSON manifest (redacted by default)
-  kubernetes <env-name>  Print Kubernetes ConfigMap and Secret YAML
+  kubernetes <env-name>  Print Kubernetes ConfigMap, Secret, and ExternalSecret YAML
   exec <env-name> -- <command...>
                          Run a command with generated environment variables
   init                   Initialize example environment files
@@ -1349,6 +1908,7 @@ Commands:
 Options:
   --dry-run             Show what would be generated without writing files
   --disk                Compare rendered files against committed files on disk (diff only)
+  --all                 Compare every environment against disk (diff --disk only)
   --verify              Verify required secrets are set and non-empty (secrets only)
   --watch               Watch *.env.ts files and regenerate on changes (generate only)
   --allow-plaintext-secrets
@@ -1357,6 +1917,8 @@ Options:
                         Load secret key/value pairs from a JSON file or stdin (-)
   --secrets-yaml <path|->
                         Load secret key/value pairs from a YAML file or stdin (-)
+  --secrets-env <path|->
+                        Load secret key/value pairs from a .env file or stdin (-)
   --extract-secrets-yaml <path|->
                         Write detected secrets as 0600 YAML or stdout (-) during import
   --cwd <path>          Change the working directory (default: current directory)
@@ -1364,8 +1926,13 @@ Options:
   --project <name>      Project name to filter (comma-separated or repeatable)
   --rebase <path>       Output directory for generated files (default: same as input)
   --flat                Generate all files in the root of the output directory (requires --rebase)
-  --only <type>         Filter Kubernetes resources: all, configmap, or secret
+  --only <type>         Filter Kubernetes resources: all, configmap, secret, external-secret, or gitops
   --namespace <name>    Set metadata.namespace on generated Kubernetes resources
+  --secret-store <name> SecretStore/ClusterSecretStore name for --only external-secret or gitops
+  --secret-store-kind <kind>
+                        Secret store kind for --only external-secret or gitops: ClusterSecretStore (default) or SecretStore
+  --remote-key-prefix <prefix>
+                        Override remoteRef.key prefix for --only external-secret or gitops
   --format <type>       Output format for docs: md (default), env-example, or json-schema
   -v, --version         Print version and exit
   -h, --help            Show this help message
@@ -1382,6 +1949,8 @@ Examples:
   genenvs check                         Validate every environment
   genenvs diff local prod               Compare local and prod safely
   genenvs diff prod --disk              Check committed files against prod config
+  genenvs diff --all --disk             Check committed files across all environments in CI
+  genenvs explain prod DB_HOST          Trace a rendered variable or schema path across projects
   genenvs docs prod                     Print Markdown reference table of variables
   genenvs docs prod --format env-example
                                          Print a .env.example template with descriptions
@@ -1390,11 +1959,17 @@ Examples:
   genenvs secrets prod --verify         Check that all required secrets are available
   sops -d secrets.prod.enc.yaml | genenvs exec prod --secrets-yaml - --allow-plaintext-secrets -- bun run start
                                          Inject piped YAML secrets without writing files
+  sops -d --output-type dotenv secrets.prod.enc.env | genenvs exec prod --secrets-env - --allow-plaintext-secrets -- bun run start
+                                         Inject piped dotenv secrets without writing files
   genenvs manifest prod                 Print redacted artifacts as JSON
   genenvs manifest prod --allow-plaintext-secrets
                                          Print artifacts with plaintext secrets as JSON
   genenvs kubernetes prod --project api --only configmap --namespace prod
                                          Print ConfigMap YAML without plaintext secrets
+  genenvs kubernetes prod --project api --only external-secret --namespace prod --secret-store vault-backend
+                                         Print ExternalSecret YAML using secretEnv sourceEnv metadata
+  genenvs kubernetes prod --project api --only gitops --namespace prod --secret-store vault-backend
+                                         Print secret-free ConfigMap + ExternalSecret YAML together
   genenvs kubernetes prod --project api --allow-plaintext-secrets
                                          Print ConfigMap and Secret YAML
   genenvs exec local --project api --allow-plaintext-secrets -- bun run start
@@ -1413,6 +1988,7 @@ function parseCliArgs(args: string[]): CliCommand {
     allowPlaintextSecrets: false,
     dryRun: false,
     disk: false,
+    all: false,
     verify: false,
     watch: false,
     cwd: process.cwd(),
@@ -1466,6 +2042,9 @@ function parseCliArgs(args: string[]): CliCommand {
       case "--disk":
         options.disk = true;
         break;
+      case "--all":
+        options.all = true;
+        break;
       case "--verify":
         options.verify = true;
         break;
@@ -1480,6 +2059,11 @@ function parseCliArgs(args: string[]): CliCommand {
       case "--secrets-yaml":
         options.secretsYaml = readOptionValue(
           "--secrets-yaml requires a file path or - for stdin",
+        );
+        break;
+      case "--secrets-env":
+        options.secretsEnv = readOptionValue(
+          "--secrets-env requires a file path or - for stdin",
         );
         break;
       case "--extract-secrets-yaml":
@@ -1514,12 +2098,18 @@ function parseCliArgs(args: string[]): CliCommand {
         break;
       case "--only": {
         const value = readOptionValue(
-          "--only requires a resource type: all, configmap, or secret",
+          "--only requires a resource type: all, configmap, secret, external-secret, or gitops",
           true,
         );
-        if (value !== "all" && value !== "configmap" && value !== "secret") {
+        if (
+          value !== "all" &&
+          value !== "configmap" &&
+          value !== "secret" &&
+          value !== "external-secret" &&
+          value !== "gitops"
+        ) {
           throw new Error(
-            `--only must be one of: all, configmap, secret (received <${value}>)`,
+            `--only must be one of: all, configmap, secret, external-secret, gitops (received <${value}>)`,
           );
         }
         options.only = value;
@@ -1536,6 +2126,53 @@ function parseCliArgs(args: string[]): CliCommand {
           );
         }
         options.namespace = value;
+        break;
+      }
+      case "--secret-store": {
+        const value = readOptionValue(
+          "--secret-store requires a Kubernetes SecretStore name",
+          true,
+        );
+        if (value.length > 253 || !KUBERNETES_SUBDOMAIN_PATTERN.test(value)) {
+          throw new Error(
+            `invalid Kubernetes secret store <${value}>: expected lowercase DNS subdomain`,
+          );
+        }
+        options.secretStore = value;
+        break;
+      }
+      case "--secret-store-kind": {
+        const value = readOptionValue(
+          "--secret-store-kind requires ClusterSecretStore or SecretStore",
+          true,
+        );
+        if (value !== "ClusterSecretStore" && value !== "SecretStore") {
+          throw new Error(
+            `--secret-store-kind must be ClusterSecretStore or SecretStore (received <${value}>)`,
+          );
+        }
+        options.secretStoreKind = value;
+        break;
+      }
+      case "--remote-key-prefix": {
+        const value = readOptionValue(
+          "--remote-key-prefix requires a non-empty prefix",
+          true,
+        );
+        const hasControlChars = Array.from(value).some((character) => {
+          const code = character.charCodeAt(0);
+          return code <= 0x1f || code === 0x7f;
+        });
+        if (hasControlChars) {
+          throw new Error(
+            "--remote-key-prefix cannot contain control characters",
+          );
+        }
+        const normalized = value.replace(/\/+$/, "");
+        if (normalized.length === 0) {
+          throw new Error("--remote-key-prefix requires a non-empty prefix");
+        }
+        options.remoteKeyPrefix = normalized;
         break;
       }
       case "--format": {
@@ -1601,6 +2238,7 @@ function parseCliArgs(args: string[]): CliCommand {
       "generate",
       "check",
       "diff",
+      "explain",
       "docs",
       "secrets",
       "manifest",
@@ -1625,20 +2263,30 @@ function parseCliArgs(args: string[]): CliCommand {
     throw new Error("--watch can only be used with generate");
   }
 
-  if (options.secretsJson !== undefined && options.secretsYaml !== undefined) {
+  const secretInputCount = [
+    options.secretsJson,
+    options.secretsYaml,
+    options.secretsEnv,
+  ].filter((value) => value !== undefined).length;
+  if (secretInputCount > 1) {
     throw new Error(
-      "--secrets-json and --secrets-yaml cannot be used together",
+      "--secrets-json, --secrets-yaml, and --secrets-env cannot be used together",
     );
   }
 
   if (
-    !["generate", "manifest", "kubernetes", "exec", "secrets"].includes(
-      command,
-    ) &&
-    (options.secretsJson !== undefined || options.secretsYaml !== undefined)
+    ![
+      "generate",
+      "manifest",
+      "kubernetes",
+      "exec",
+      "secrets",
+      "explain",
+    ].includes(command) &&
+    secretInputCount > 0
   ) {
     throw new Error(
-      "--secrets-json and --secrets-yaml can only be used with generate, manifest, kubernetes, exec, or secrets",
+      "--secrets-json, --secrets-yaml, and --secrets-env can only be used with generate, manifest, kubernetes, exec, secrets, or explain",
     );
   }
 
@@ -1648,7 +2296,9 @@ function parseCliArgs(args: string[]): CliCommand {
 
   if (
     options.watch &&
-    (options.secretsJson === "-" || options.secretsYaml === "-")
+    (options.secretsJson === "-" ||
+      options.secretsYaml === "-" ||
+      options.secretsEnv === "-")
   ) {
     throw new Error("--watch cannot be used with stdin secrets (-)");
   }
@@ -1680,6 +2330,10 @@ function parseCliArgs(args: string[]): CliCommand {
     throw new Error("--disk can only be used with diff");
   }
 
+  if (!(command === "diff" && options.disk) && options.all) {
+    throw new Error("--all can only be used with diff --disk");
+  }
+
   if (command !== "docs" && options.format !== undefined) {
     throw new Error("--format can only be used with docs");
   }
@@ -1697,6 +2351,20 @@ function parseCliArgs(args: string[]): CliCommand {
     (options.only !== undefined || options.namespace !== undefined)
   ) {
     throw new Error("--only and --namespace can only be used with kubernetes");
+  }
+
+  if (
+    (options.secretStore !== undefined ||
+      options.secretStoreKind !== undefined ||
+      options.remoteKeyPrefix !== undefined) &&
+    !(
+      command === "kubernetes" &&
+      (options.only === "external-secret" || options.only === "gitops")
+    )
+  ) {
+    throw new Error(
+      "--secret-store, --secret-store-kind, and --remote-key-prefix can only be used with kubernetes --only external-secret or gitops",
+    );
   }
 
   switch (command) {
@@ -1723,7 +2391,13 @@ function parseCliArgs(args: string[]): CliCommand {
         args: [],
       };
     case "diff":
-      if (options.disk) {
+      if (options.disk && options.all) {
+        if (parsedArgs.length !== 0) {
+          throw new Error(
+            "diff --all --disk takes no environment name arguments",
+          );
+        }
+      } else if (options.disk) {
         if (parsedArgs.length !== 1) {
           throw new Error(
             "diff --disk command requires exactly one argument: the environment name",
@@ -1736,9 +2410,23 @@ function parseCliArgs(args: string[]): CliCommand {
       }
       return {
         name: "diff",
-        description: options.disk
-          ? "Compare rendered environment against files on disk"
-          : "Compare two environments with secrets redacted",
+        description: options.all
+          ? "Compare all environments against files on disk"
+          : options.disk
+            ? "Compare rendered environment against files on disk"
+            : "Compare two environments with secrets redacted",
+        options,
+        args: parsedArgs,
+      };
+    case "explain":
+      if (parsedArgs.length !== 2) {
+        throw new Error(
+          "explain command requires an environment name and key: explain <env-name> <key>",
+        );
+      }
+      return {
+        name: "explain",
+        description: "Trace a variable or schema path across projects",
         options,
         args: parsedArgs,
       };
@@ -1888,6 +2576,7 @@ export async function runCli() {
       command.options.cwd = targetDir;
       if (
         command.name !== "diff" &&
+        command.name !== "explain" &&
         command.name !== "docs" &&
         command.name !== "secrets" &&
         command.name !== "manifest" &&
@@ -1910,6 +2599,10 @@ export async function runCli() {
       } else if (command.options.secretsYaml !== undefined) {
         setSecretOverrides(
           await loadSecretsInput("yaml", command.options.secretsYaml),
+        );
+      } else if (command.options.secretsEnv !== undefined) {
+        setSecretOverrides(
+          await loadSecretsInput("env", command.options.secretsEnv),
         );
       }
     }
@@ -1971,24 +2664,40 @@ export async function runCli() {
         break;
       case "diff":
         if (
-          command.options.disk
-            ? await diffEnvironmentAgainstDisk(
-                command.args[0],
+          command.options.disk && command.options.all
+            ? await diffAllEnvironmentsAgainstDisk(
                 process.cwd(),
                 command.options.rebase ?? process.cwd(),
                 command.options.projects,
                 command.options.noEnvComments,
                 command.options.flat,
               )
-            : await diffEnvironments(
-                command.args[0],
-                command.args[1],
-                process.cwd(),
-                command.options.projects,
-              )
+            : command.options.disk
+              ? await diffEnvironmentAgainstDisk(
+                  command.args[0],
+                  process.cwd(),
+                  command.options.rebase ?? process.cwd(),
+                  command.options.projects,
+                  command.options.noEnvComments,
+                  command.options.flat,
+                )
+              : await diffEnvironments(
+                  command.args[0],
+                  command.args[1],
+                  process.cwd(),
+                  command.options.projects,
+                )
         ) {
           process.exitCode = 1;
         }
+        break;
+      case "explain":
+        await explainEnvironmentKey(
+          command.args[0],
+          command.args[1],
+          process.cwd(),
+          command.options.projects,
+        );
         break;
       case "docs":
         await printEnvironmentDocs(
@@ -2022,6 +2731,9 @@ export async function runCli() {
           command.options.allowPlaintextSecrets,
           command.options.only,
           command.options.namespace,
+          command.options.secretStore,
+          command.options.secretStoreKind,
+          command.options.remoteKeyPrefix,
         );
         break;
       case "exec":

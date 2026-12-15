@@ -85,7 +85,10 @@ function stripUnquotedInlineComment(raw: string): string {
 }
 
 export function parseDotEnv(content: string): ParsedDotEnvEntry[] {
-  const lines = content.split(/\r\n|\n|\r/);
+  const normalizedContent = content.startsWith("\uFEFF")
+    ? content.slice(1)
+    : content;
+  const lines = normalizedContent.split(/\r\n|\n|\r/);
   const entries = new Map<string, ParsedDotEnvEntry>();
   let pendingComments: string[] = [];
 

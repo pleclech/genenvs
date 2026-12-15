@@ -123,6 +123,10 @@ try {
   );
   assert(help.stdout.includes("check"), "Packed CLI check command is missing");
   assert(help.stdout.includes("diff"), "Packed CLI diff command is missing");
+  assert(
+    help.stdout.includes("explain"),
+    "Packed CLI explain command is missing",
+  );
   assert(help.stdout.includes("docs"), "Packed CLI docs command is missing");
   assert(
     help.stdout.includes("secrets"),
@@ -133,9 +137,19 @@ try {
     "Packed CLI import command is missing",
   );
   assert(help.stdout.includes("--disk"), "Packed CLI --disk option is missing");
+  assert(help.stdout.includes("--all"), "Packed CLI --all option is missing");
+  assert(
+    help.stdout.includes("external-secret"),
+    "Packed CLI external-secret mode is missing",
+  );
+  assert(help.stdout.includes("gitops"), "Packed CLI gitops mode is missing");
   assert(
     help.stdout.includes("--secrets-yaml"),
     "Packed CLI --secrets-yaml option is missing",
+  );
+  assert(
+    help.stdout.includes("--secrets-env"),
+    "Packed CLI --secrets-env option is missing",
   );
   assert(
     help.stdout.includes("--watch"),

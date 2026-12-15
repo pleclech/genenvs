@@ -56,6 +56,13 @@ DB_HOST=db.internal
     ]);
   });
 
+  test("strips UTF-8 BOM before parsing keys", () => {
+    expect(parseDotEnv("\uFEFFDB_HOST=localhost\nPORT=5432\n")).toEqual([
+      { key: "DB_HOST", value: "localhost" },
+      { key: "PORT", value: "5432" },
+    ]);
+  });
+
   test("rejects malformed lines without echoing raw values", () => {
     expect(() => parseDotEnv("BAD_LINE_WITHOUT_EQUALS super-secret")).toThrow(
       "invalid .env syntax at line 1",

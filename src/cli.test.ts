@@ -126,7 +126,13 @@ export const config = makeConfig(
 }
 
 beforeAll(async () => {
-  const result = await run([process.execPath, "run", "build"]);
+  const result = await run([
+    process.execPath,
+    "build",
+    "src/index.ts",
+    "--target=bun",
+    "--outdir=./dist/",
+  ]);
   if (result.exitCode !== 0) {
     throw new Error(`Unable to build CLI:\n${result.stdout}\n${result.stderr}`);
   }
@@ -1469,7 +1475,7 @@ export const config = makeConfig(
     for (const versionArg of ["--version", "-v", "version"]) {
       const versionResult = await runCli([versionArg]);
       expect(versionResult.exitCode).toBe(0);
-      expect(versionResult.stdout.trim()).toBe("2.3.0");
+      expect(versionResult.stdout.trim()).toBe("2.4.0");
     }
 
     const dryRunCheck = await runCli(["check", "--dry-run"]);
@@ -1771,7 +1777,7 @@ export const config = makeConfig(
     ]);
     expect(bothFlags.exitCode).not.toBe(0);
     expect(bothFlags.stderr).toContain(
-      "--secrets-json and --secrets-yaml cannot be used together",
+      "--secrets-json, --secrets-yaml, and --secrets-env cannot be used together",
     );
 
     const wrongCmd = await runCli([
@@ -1783,7 +1789,7 @@ export const config = makeConfig(
     ]);
     expect(wrongCmd.exitCode).not.toBe(0);
     expect(wrongCmd.stderr).toContain(
-      "--secrets-json and --secrets-yaml can only be used with",
+      "--secrets-json, --secrets-yaml, and --secrets-env can only be used with",
     );
   });
 
@@ -2261,6 +2267,603 @@ export const config = makeConfig(
     expect(wrongCmd.exitCode).not.toBe(0);
     expect(wrongCmd.stderr).toContain(
       "--extract-secrets-yaml can only be used with import",
+    );
+  });
+
+  test("supports --secrets-env from file and stdin with mutual exclusion and safe errors", async () => {
+    const projectDir = await createProject();
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "prod.env.ts"),
+      `import { makeConfig, makeEnv, secretEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({
+  host: "string",
+  dbPass: secretEnv("ENV_DB_PASS", "DB password"),
+  apiKey: secretEnv("ENV_API_KEY", "API key"),
+});
+export const config = makeConfig(
+  makeEnv(Schema, { host: "env.internal" }),
+  { project: "api", file: ".env", dirs: ["api"], keys: [".host", ".dbPass", ".apiKey"] },
+);
+`,
+    );
+
+    const stdinExec = await runCli(
+      [
+        "exec",
+        "prod",
+        "--cwd",
+        projectDir,
+        "--secrets-env",
+        "-",
+        "--allow-plaintext-secrets",
+        "--",
+        process.execPath,
+        "-e",
+        "console.log(JSON.stringify({ db: process.env.DBPASS, api: process.env.APIKEY, extra: process.env.EXTRA ?? null }))",
+      ],
+      PACKAGE_DIR,
+      { ENV_DB_PASS: undefined, ENV_API_KEY: undefined },
+      'export ENV_DB_PASS="env-db # pass"\nENV_API_KEY=env-api-key\nEXTRA=ignored\n',
+    );
+    expect(stdinExec.exitCode).toBe(0);
+    expect(JSON.parse(stdinExec.stdout.trim())).toEqual({
+      db: "env-db # pass",
+      api: "env-api-key",
+      extra: null,
+    });
+
+    const envSecretsPath = path.join(projectDir, "secrets.env");
+    await writeFile(
+      envSecretsPath,
+      "ENV_DB_PASS=file-db-pass\nENV_API_KEY=file-api-key\n",
+    );
+    const verify = await runCli(
+      [
+        "secrets",
+        "prod",
+        "--cwd",
+        projectDir,
+        "--secrets-env",
+        envSecretsPath,
+        "--verify",
+      ],
+      PACKAGE_DIR,
+      { ENV_DB_PASS: undefined, ENV_API_KEY: undefined },
+    );
+    expect(verify.exitCode).toBe(0);
+    expect(verify.stdout).toContain("✓ ENV_API_KEY");
+    expect(verify.stdout).toContain("✓ ENV_DB_PASS");
+
+    const malformed = await runCli(
+      [
+        "manifest",
+        "prod",
+        "--cwd",
+        projectDir,
+        "--secrets-env",
+        "-",
+        "--allow-plaintext-secrets",
+      ],
+      PACKAGE_DIR,
+      undefined,
+      'BROKEN_KEY="unterminated_secret_payload\n',
+    );
+    expect(malformed.exitCode).not.toBe(0);
+    expect(malformed.stderr).toContain("failed to parse ENV secrets input");
+    expect(malformed.stderr).not.toContain("unterminated_secret_payload");
+
+    const conflict = await runCli([
+      "secrets",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--secrets-env",
+      envSecretsPath,
+      "--secrets-yaml",
+      "-",
+    ]);
+    expect(conflict.exitCode).not.toBe(0);
+    expect(conflict.stderr).toContain(
+      "--secrets-json, --secrets-yaml, and --secrets-env cannot be used together",
+    );
+
+    const watchStdin = await runCli([
+      "generate",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--watch",
+      "--secrets-env",
+      "-",
+    ]);
+    expect(watchStdin.exitCode).not.toBe(0);
+    expect(watchStdin.stderr).toContain(
+      "--watch cannot be used with stdin secrets (-)",
+    );
+  });
+
+  test("kubernetes --only external-secret emits valid ExternalSecret YAML without decryption", async () => {
+    const projectDir = await createProject();
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "prod.env.ts"),
+      `import { makeConfig, makeEnv, secretEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({
+  host: "string",
+  dbPass: secretEnv("EXT_DB_PASS", "DB password"),
+  apiKey: secretEnv("EXT_API_KEY", "API key"),
+});
+export const config = makeConfig(
+  makeEnv(Schema, { host: "k8s.internal" }),
+  { project: "api", file: ".env", dirs: ["api"], keys: [".host", ".dbPass", ".apiKey"] },
+);
+`,
+    );
+
+    const defaultOut = await runCli(
+      [
+        "kubernetes",
+        "prod",
+        "--cwd",
+        projectDir,
+        "--only",
+        "external-secret",
+        "--namespace",
+        "prod",
+      ],
+      PACKAGE_DIR,
+      { EXT_DB_PASS: undefined, EXT_API_KEY: undefined },
+    );
+    expect(defaultOut.exitCode).toBe(0);
+    expect(Bun.YAML.parse(defaultOut.stdout)).toEqual({
+      apiVersion: "external-secrets.io/v1",
+      kind: "ExternalSecret",
+      metadata: {
+        name: "genenvs-api-prod-secrets",
+        namespace: "prod",
+      },
+      spec: {
+        secretStoreRef: {
+          name: "default",
+          kind: "ClusterSecretStore",
+        },
+        target: {
+          name: "genenvs-api-prod-secrets",
+        },
+        data: [
+          {
+            secretKey: "APIKEY",
+            remoteRef: { key: "prod/api/EXT_API_KEY" },
+          },
+          {
+            secretKey: "DBPASS",
+            remoteRef: { key: "prod/api/EXT_DB_PASS" },
+          },
+        ],
+      },
+    });
+
+    const customOut = await runCli(
+      [
+        "kubernetes",
+        "prod",
+        "--cwd",
+        projectDir,
+        "--only",
+        "external-secret",
+        "--secret-store",
+        "vault-backend",
+        "--secret-store-kind",
+        "SecretStore",
+        "--remote-key-prefix",
+        "kv/data/myapp/",
+      ],
+      PACKAGE_DIR,
+      { EXT_DB_PASS: undefined, EXT_API_KEY: undefined },
+    );
+    expect(customOut.exitCode).toBe(0);
+    expect(Bun.YAML.parse(customOut.stdout)).toEqual({
+      apiVersion: "external-secrets.io/v1",
+      kind: "ExternalSecret",
+      metadata: {
+        name: "genenvs-api-prod-secrets",
+      },
+      spec: {
+        secretStoreRef: {
+          name: "vault-backend",
+          kind: "SecretStore",
+        },
+        target: {
+          name: "genenvs-api-prod-secrets",
+        },
+        data: [
+          {
+            secretKey: "APIKEY",
+            remoteRef: { key: "kv/data/myapp/EXT_API_KEY" },
+          },
+          {
+            secretKey: "DBPASS",
+            remoteRef: { key: "kv/data/myapp/EXT_DB_PASS" },
+          },
+        ],
+      },
+    });
+
+    const invalidFlag = await runCli([
+      "kubernetes",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--only",
+      "configmap",
+      "--secret-store",
+      "vault-backend",
+    ]);
+    expect(invalidFlag.exitCode).not.toBe(0);
+    expect(invalidFlag.stderr).toContain(
+      "--secret-store, --secret-store-kind, and --remote-key-prefix can only be used with kubernetes --only external-secret",
+    );
+  });
+
+  test("diff --all --disk checks every non-base environment against disk", async () => {
+    const projectDir = await mkdtemp(path.join(tmpdir(), "genenvs-diff-all-"));
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "base.env.ts"),
+      `import { makeConfig, makeEnv, type } from ${JSON.stringify(packageUrl)};
+export const EnvSchema = type({ env: "string", host: "string" });
+export const baseEnv = makeEnv(EnvSchema, { env: "base", host: "base.internal" });
+export const config = makeConfig(baseEnv, {
+  project: "api",
+  file: ".env",
+  dirs: ["api"],
+  keys: [".env", ".host"],
+});
+`,
+    );
+    await mkdir(path.join(projectDir, "stage-out"), { recursive: true });
+    await mkdir(path.join(projectDir, "prod-out"), { recursive: true });
+
+    await writeFile(
+      path.join(projectDir, "stage.env.ts"),
+      `import { makeConfig, makeEnv } from ${JSON.stringify(packageUrl)};
+import { EnvSchema, baseEnv } from "./base.env";
+export const config = makeConfig(
+  makeEnv(EnvSchema, baseEnv, { env: "stage", host: "stage.internal" }),
+  { project: "api", file: ".env", dirs: ["stage-out"], keys: [".env", ".host"] },
+);
+`,
+    );
+    await writeFile(
+      path.join(projectDir, "prod.env.ts"),
+      `import { makeConfig, makeEnv } from ${JSON.stringify(packageUrl)};
+import { EnvSchema, baseEnv } from "./base.env";
+export const config = makeConfig(
+  makeEnv(EnvSchema, baseEnv, { env: "prod", host: "prod.internal" }),
+  { project: "api", file: ".env", dirs: ["prod-out"], keys: [".env", ".host"] },
+);
+`,
+    );
+
+    expect(
+      (await runCli(["generate", "stage", "--cwd", projectDir])).exitCode,
+    ).toBe(0);
+    expect(
+      (await runCli(["generate", "prod", "--cwd", projectDir])).exitCode,
+    ).toBe(0);
+
+    const synced = await runCli([
+      "diff",
+      "--all",
+      "--disk",
+      "--cwd",
+      projectDir,
+    ]);
+    expect(synced.exitCode).toBe(0);
+    expect(synced.stdout.trim()).toBe("");
+
+    await writeFile(
+      path.join(projectDir, "prod-out/.env"),
+      'ENV="prod"\nHOST="stale.internal"\n',
+    );
+    const drifted = await runCli([
+      "diff",
+      "--all",
+      "--disk",
+      "--cwd",
+      projectDir,
+    ]);
+    expect(drifted.exitCode).toBe(1);
+    expect(drifted.stdout).toContain("+++ prod:prod-out/.env");
+    expect(drifted.stdout).toContain('-HOST="stale.internal"');
+    expect(drifted.stdout).toContain('+HOST="prod.internal"');
+
+    const badArg = await runCli([
+      "diff",
+      "--all",
+      "--disk",
+      "prod",
+      "--cwd",
+      projectDir,
+    ]);
+    expect(badArg.exitCode).not.toBe(0);
+    expect(badArg.stderr).toContain(
+      "diff --all --disk takes no environment name arguments",
+    );
+
+    const missingDisk = await runCli(["diff", "--all", "--cwd", projectDir]);
+    expect(missingDisk.exitCode).not.toBe(0);
+    expect(missingDisk.stderr).toContain(
+      "--all can only be used with diff --disk",
+    );
+  });
+
+  test("explain traces ENV keys and schema dot-paths without revealing secrets", async () => {
+    const projectDir = await createProject();
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "prod.env.ts"),
+      `import { makeConfig, makeEnv, secretEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({
+  database: {
+    host: type("string").describe("Primary DB host"),
+    pass: secretEnv("EXPLAIN_DB_PASS", "Primary DB password"),
+  },
+});
+export const config = makeConfig(
+  makeEnv(Schema, { database: { host: "db.prod.internal" } }),
+  { project: "api", file: ".env", dirs: ["api"], keys: [".database"] },
+  { project: "worker", file: "worker.yaml", dirs: ["worker"], stripPrefix: ".database", keys: [".database"] },
+);
+`,
+    );
+
+    const publicVar = await runCli([
+      "explain",
+      "prod",
+      "DATABASE_HOST",
+      "--cwd",
+      projectDir,
+    ]);
+    expect(publicVar.exitCode).toBe(0);
+    expect(publicVar.stdout).toContain("Env var:     DATABASE_HOST");
+    expect(publicVar.stdout).toContain("Value:       db.prod.internal");
+    expect(publicVar.stdout).toContain("Secret:      no");
+    expect(publicVar.stdout).toContain("Description: Primary DB host");
+    expect(publicVar.stdout).toContain("Schema path: database.host");
+    expect(publicVar.stdout).toContain(
+      "- api: api/.env (env, schema: database.host)",
+    );
+
+    const secretVar = await runCli(
+      ["explain", "prod", "DATABASE_PASS", "--cwd", projectDir],
+      PACKAGE_DIR,
+      { EXPLAIN_DB_PASS: "super-secret-value" },
+    );
+    expect(secretVar.exitCode).toBe(0);
+    expect(secretVar.stdout).toContain("Value:       [REDACTED]");
+    expect(secretVar.stdout).toContain("Secret:      yes");
+    expect(secretVar.stdout).toContain("Source env:  EXPLAIN_DB_PASS (set)");
+    expect(secretVar.stdout).not.toContain("super-secret-value");
+
+    const schemaPath = await runCli([
+      "explain",
+      "prod",
+      ".database.host",
+      "--cwd",
+      projectDir,
+    ]);
+    expect(schemaPath.exitCode).toBe(0);
+    expect(schemaPath.stdout).toContain("Schema path: database.host");
+    expect(schemaPath.stdout).toContain("Value:       db.prod.internal");
+    expect(schemaPath.stdout).toContain(
+      "- api: api/.env (env, var: DATABASE_HOST)",
+    );
+    expect(schemaPath.stdout).toContain("- worker: worker/worker.yaml (yaml)");
+
+    const schemaPropertyRejected = await runCli([
+      "explain",
+      "prod",
+      "$schema",
+      "--cwd",
+      projectDir,
+    ]);
+    expect(schemaPropertyRejected.exitCode).not.toBe(0);
+    expect(schemaPropertyRejected.stderr).toContain(
+      "not found in schema or selected projects",
+    );
+
+    const parentSecretRedacted = await runCli(
+      ["explain", "prod", "database", "--cwd", projectDir],
+      PACKAGE_DIR,
+      { EXPLAIN_DB_PASS: undefined },
+    );
+    expect(parentSecretRedacted.exitCode).toBe(0);
+    expect(parentSecretRedacted.stdout).toContain("Value:       [REDACTED]");
+    expect(parentSecretRedacted.stdout).toContain("Secret:      yes");
+    expect(parentSecretRedacted.stdout).not.toContain(
+      "__GENENVS_MISSING_SECRET__",
+    );
+
+    const withPipedYaml = await runCli(
+      [
+        "explain",
+        "prod",
+        "DATABASE_PASS",
+        "--cwd",
+        projectDir,
+        "--secrets-yaml",
+        "-",
+      ],
+      PACKAGE_DIR,
+      { EXPLAIN_DB_PASS: undefined },
+      "EXPLAIN_DB_PASS: piped-secret-never-printed\n",
+    );
+    expect(withPipedYaml.exitCode).toBe(0);
+    expect(withPipedYaml.stdout).toContain("Value:       [REDACTED]");
+    expect(withPipedYaml.stdout).toContain(
+      "Source env:  EXPLAIN_DB_PASS (set)",
+    );
+    expect(withPipedYaml.stdout).not.toContain("piped-secret-never-printed");
+
+    const unknown = await runCli([
+      "explain",
+      "prod",
+      "NO_SUCH_KEY",
+      "--cwd",
+      projectDir,
+    ]);
+    expect(unknown.exitCode).not.toBe(0);
+    expect(unknown.stderr).toContain(
+      "not found in schema or selected projects",
+    );
+  });
+
+  test("explain prints per-target values when multiple projects emit the same ENV var differently", async () => {
+    const projectDir = await mkdtemp(
+      path.join(tmpdir(), "genenvs-explain-multi-"),
+    );
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "prod.env.ts"),
+      `import { makeConfig, makeEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({
+  alpha: { host: "string" },
+  beta: { host: "string" },
+});
+export const config = makeConfig(
+  makeEnv(Schema, { alpha: { host: "alpha.internal" }, beta: { host: "beta.internal" } }),
+  { project: "alpha", file: ".env", dirs: ["alpha"], stripPrefix: ".alpha", keys: [".alpha"] },
+  { project: "beta", file: ".env", dirs: ["beta"], stripPrefix: ".beta", keys: [".beta"] },
+);
+`,
+    );
+
+    const out = await runCli(["explain", "prod", "HOST", "--cwd", projectDir]);
+    expect(out.exitCode).toBe(0);
+    expect(out.stdout).toContain("Value:       (varies by target)");
+    expect(out.stdout).toContain(
+      "- alpha: alpha/.env (env, schema: alpha.host, value: alpha.internal, secret: no)",
+    );
+    expect(out.stdout).toContain(
+      "- beta: beta/.env (env, schema: beta.host, value: beta.internal, secret: no)",
+    );
+  });
+
+  test("handles UTF-8 BOM secrets input, kubernetes --only gitops, DNS subdomain stores, and prefix control-char checks", async () => {
+    const projectDir = await createProject();
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+    await writeFile(
+      path.join(projectDir, "prod.env.ts"),
+      `import { makeConfig, makeEnv, secretEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({
+  host: "string",
+  dbPass: secretEnv("GITOPS_DB_PASS", "DB password"),
+});
+export const config = makeConfig(
+  makeEnv(Schema, { host: "gitops.internal" }),
+  { project: "api", file: ".env", dirs: ["api"], keys: [".host", ".dbPass"] },
+);
+`,
+    );
+
+    const bomVerify = await runCli(
+      [
+        "secrets",
+        "prod",
+        "--cwd",
+        projectDir,
+        "--secrets-env",
+        "-",
+        "--verify",
+      ],
+      PACKAGE_DIR,
+      { GITOPS_DB_PASS: undefined },
+      "\uFEFFGITOPS_DB_PASS=bom-secret\n",
+    );
+    expect(bomVerify.exitCode).toBe(0);
+    expect(bomVerify.stdout).toContain("✓ GITOPS_DB_PASS");
+
+    const bomJsonVerify = await runCli(
+      [
+        "secrets",
+        "prod",
+        "--cwd",
+        projectDir,
+        "--secrets-json",
+        "-",
+        "--verify",
+      ],
+      PACKAGE_DIR,
+      { GITOPS_DB_PASS: undefined },
+      '\uFEFF{"GITOPS_DB_PASS":"bom-json-secret"}',
+    );
+    expect(bomJsonVerify.exitCode).toBe(0);
+    expect(bomJsonVerify.stdout).toContain("✓ GITOPS_DB_PASS");
+
+    const gitopsOut = await runCli(
+      [
+        "kubernetes",
+        "prod",
+        "--cwd",
+        projectDir,
+        "--only",
+        "gitops",
+        "--namespace",
+        "prod",
+        "--secret-store",
+        "vault.prod.internal",
+        "--remote-key-prefix",
+        "kv/prod/api",
+      ],
+      PACKAGE_DIR,
+      { GITOPS_DB_PASS: undefined },
+    );
+    expect(gitopsOut.exitCode).toBe(0);
+    const docs = gitopsOut.stdout
+      .split(/\n---\n/)
+      .map((doc) => Bun.YAML.parse(doc));
+    expect(docs).toEqual([
+      {
+        apiVersion: "v1",
+        kind: "ConfigMap",
+        metadata: { name: "genenvs-api-prod", namespace: "prod" },
+        data: { HOST: "gitops.internal" },
+      },
+      {
+        apiVersion: "external-secrets.io/v1",
+        kind: "ExternalSecret",
+        metadata: { name: "genenvs-api-prod-secrets", namespace: "prod" },
+        spec: {
+          secretStoreRef: {
+            name: "vault.prod.internal",
+            kind: "ClusterSecretStore",
+          },
+          target: { name: "genenvs-api-prod-secrets" },
+          data: [
+            {
+              secretKey: "DBPASS",
+              remoteRef: { key: "kv/prod/api/GITOPS_DB_PASS" },
+            },
+          ],
+        },
+      },
+    ]);
+
+    const badPrefix = await runCli([
+      "kubernetes",
+      "prod",
+      "--cwd",
+      projectDir,
+      "--only",
+      "external-secret",
+      "--remote-key-prefix",
+      "bad\nprefix",
+    ]);
+    expect(badPrefix.exitCode).not.toBe(0);
+    expect(badPrefix.stderr).toContain(
+      "--remote-key-prefix cannot contain control characters",
     );
   });
 });
