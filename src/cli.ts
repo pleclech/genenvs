@@ -4,6 +4,7 @@ import path from "node:path";
 import { Glob } from "bun";
 import { printDiffContent, printUnifiedHunkDiff } from "./diff";
 import { escapeCommentControlCharacters, quoteEnvString } from "./env";
+import { runImport } from "./import";
 import { runInit } from "./init";
 import { generateEnv, renderEnv, validateDestinationPath } from "./render";
 import { getSchemaDescriptions } from "./schema";
@@ -17,7 +18,7 @@ import type {
 } from "./types";
 import { serializeYamlObject } from "./yaml";
 
-export const VERSION = "2.2.0";
+export const VERSION = "2.3.0";
 
 const INITIAL_SCRIPT_PATH =
   process.argv[1] && !process.argv[1].startsWith("/$bunfs/")
@@ -157,6 +158,7 @@ const VALUE_OPTIONS = new Set([
   "--format",
   "--secrets-json",
   "--secrets-yaml",
+  "--extract-secrets-yaml",
 ]);
 
 type CliOptions = {
@@ -175,6 +177,7 @@ type CliOptions = {
   format?: DocsFormat;
   secretsJson?: string;
   secretsYaml?: string;
+  extractSecretsYaml?: string;
 };
 
 type CliCommand =
@@ -214,7 +217,13 @@ type CliCommand =
     }
   | { name: "exec"; description: string; options: CliOptions; args: string[] }
   | { name: "list"; description: string; options: CliOptions; args: string[] }
-  | { name: "init"; description: string; options: CliOptions; args: string[] };
+  | { name: "init"; description: string; options: CliOptions; args: string[] }
+  | {
+      name: "import";
+      description: string;
+      options: CliOptions;
+      args: string[];
+    };
 
 async function loadEnvironmentForCli(
   envName: string,
@@ -1331,6 +1340,8 @@ Commands:
   exec <env-name> -- <command...>
                          Run a command with generated environment variables
   init                   Initialize example environment files
+  import <file | name=file>...
+                         Import existing .env files into base.env.ts and <env>.env.ts
   list                   List available projects
   help                   Show this help message
   version                Show version information
@@ -1346,6 +1357,8 @@ Options:
                         Load secret key/value pairs from a JSON file or stdin (-)
   --secrets-yaml <path|->
                         Load secret key/value pairs from a YAML file or stdin (-)
+  --extract-secrets-yaml <path|->
+                        Write detected secrets as 0600 YAML or stdout (-) during import
   --cwd <path>          Change the working directory (default: current directory)
   --no-env-comments     Omit generated headers across all formats and comments in .env files
   --project <name>      Project name to filter (comma-separated or repeatable)
@@ -1359,6 +1372,11 @@ Options:
 
 Examples:
   genenvs init                          Initialize example environment files
+  genenvs import .env.example           Scaffold base.env.ts + local.env.ts from .env.example
+  genenvs import local=.env.local prod=.env.prod
+                                         Import multiple .env files into inherited configs
+  genenvs import prod=.env.prod --extract-secrets-yaml - | sops -e --input-type yaml --output-type yaml /dev/stdin > secrets.prod.enc.yaml
+                                         Import schema and pipe extracted secrets straight into sops
   genenvs generate local                Generate local environment config
   genenvs generate local --watch        Regenerate automatically when *.env.ts files change
   genenvs check                         Validate every environment
@@ -1464,6 +1482,11 @@ function parseCliArgs(args: string[]): CliCommand {
           "--secrets-yaml requires a file path or - for stdin",
         );
         break;
+      case "--extract-secrets-yaml":
+        options.extractSecretsYaml = readOptionValue(
+          "--extract-secrets-yaml requires a file path or - for stdout",
+        );
+        break;
       case "--allow-plaintext-secrets":
         options.allowPlaintextSecrets = true;
         break;
@@ -1553,8 +1576,15 @@ function parseCliArgs(args: string[]): CliCommand {
     }
   }
 
-  if (command !== "generate" && command !== "init" && options.dryRun) {
-    throw new Error("--dry-run can only be used with generate or init");
+  if (
+    command !== "generate" &&
+    command !== "init" &&
+    command !== "import" &&
+    options.dryRun
+  ) {
+    throw new Error(
+      "--dry-run can only be used with generate, init, or import",
+    );
   }
 
   if (
@@ -1576,10 +1606,15 @@ function parseCliArgs(args: string[]): CliCommand {
       "manifest",
       "kubernetes",
       "exec",
+      "import",
     ].includes(command) &&
     projects.length > 0
   ) {
     throw new Error(`--project cannot be used with ${command}`);
+  }
+
+  if (command === "import" && projects.length > 1) {
+    throw new Error("--project accepts a single project name with import");
   }
 
   if (command !== "secrets" && options.verify) {
@@ -1605,6 +1640,10 @@ function parseCliArgs(args: string[]): CliCommand {
     throw new Error(
       "--secrets-json and --secrets-yaml can only be used with generate, manifest, kubernetes, exec, or secrets",
     );
+  }
+
+  if (command !== "import" && options.extractSecretsYaml !== undefined) {
+    throw new Error("--extract-secrets-yaml can only be used with import");
   }
 
   if (
@@ -1789,6 +1828,18 @@ function parseCliArgs(args: string[]): CliCommand {
         options,
         args: [],
       };
+    case "import":
+      if (parsedArgs.length === 0) {
+        throw new Error(
+          "import command requires at least one input file: import <file | name=file>...",
+        );
+      }
+      return {
+        name: "import",
+        description: "Import existing .env files into genenvs modules",
+        options,
+        args: parsedArgs,
+      };
     case "help":
       return { name: "help", description: "Show help", options, args: [] };
     default:
@@ -1841,7 +1892,11 @@ export async function runCli() {
         command.name !== "secrets" &&
         command.name !== "manifest" &&
         command.name !== "kubernetes" &&
-        command.name !== "exec"
+        command.name !== "exec" &&
+        !(
+          command.name === "import" &&
+          command.options.extractSecretsYaml === "-"
+        )
       ) {
         console.log(`Changed working directory to: ${targetDir}`);
       }
@@ -1983,6 +2038,15 @@ export async function runCli() {
         break;
       case "init":
         await runInit(command.options.cwd, command.options.dryRun);
+        break;
+      case "import":
+        await runImport({
+          inputs: command.args,
+          cwd: process.cwd(),
+          dryRun: command.options.dryRun,
+          project: command.options.projects?.[0],
+          extractSecretsYaml: command.options.extractSecretsYaml,
+        });
         break;
     }
   } catch (error) {

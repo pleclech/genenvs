@@ -128,6 +128,10 @@ try {
     help.stdout.includes("secrets"),
     "Packed CLI secrets command is missing",
   );
+  assert(
+    help.stdout.includes("import"),
+    "Packed CLI import command is missing",
+  );
   assert(help.stdout.includes("--disk"), "Packed CLI --disk option is missing");
   assert(
     help.stdout.includes("--secrets-yaml"),

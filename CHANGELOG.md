@@ -4,6 +4,16 @@ All notable changes to `@atoc/genenvs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.3.0]
+
+### Added
+- `genenvs import <file | name=file>...` command to bootstrap `base.env.ts` and inherited `<env>.env.ts` modules from existing `.env` / `.env.example` files with conservative type inference (`boolean`, `number.integer`, `number`, `string`), `.describe(...)` comment extraction, `--dry-run`, `--project <name>`, and automatic secret detection (`secretEnv`) across key names, PEM private keys, provider tokens, credential-bearing URLs, and JWTs without writing plaintext secrets into TypeScript files.
+- `--extract-secrets-yaml <path|->` option on `genenvs import` to emit detected secret `KEY: value` pairs as a `0600` YAML file or pure YAML on stdout (routing status logs to stderr) for one-step piping into `sops -e`.
+
+### Documentation
+- Added Team Local Development guidance (shared committed defaults + gitignored `*.override.env.ts` using `withEnv`) and the `genenvs import --extract-secrets-yaml - | sops -e` migration example in `docs/secrets-with-sops.md` and `README.md`.
+- Updated `README.md` (stack-agnostic tagline/installation wording, Quick Start `import` examples, `--secrets-yaml -` piping, `0600` secret file permissions, `diff --disk` flags, and `hasSecrets?` API metadata) and added `description` / `keywords` metadata to `package.json`.
+
 ## [2.2.0]
 
 ### Added

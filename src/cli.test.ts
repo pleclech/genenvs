@@ -1469,13 +1469,13 @@ export const config = makeConfig(
     for (const versionArg of ["--version", "-v", "version"]) {
       const versionResult = await runCli([versionArg]);
       expect(versionResult.exitCode).toBe(0);
-      expect(versionResult.stdout.trim()).toBe("2.2.0");
+      expect(versionResult.stdout.trim()).toBe("2.3.0");
     }
 
     const dryRunCheck = await runCli(["check", "--dry-run"]);
     expect(dryRunCheck.exitCode).not.toBe(0);
     expect(dryRunCheck.stderr).toContain(
-      "--dry-run can only be used with generate or init",
+      "--dry-run can only be used with generate, init, or import",
     );
 
     const plaintextDiff = await runCli([
@@ -2064,5 +2064,203 @@ export const config = makeConfig(
 
     const exitCode = await subprocess.exited;
     expect(exitCode).toBe(0);
+  });
+
+  test("import scaffolds base.env.ts and multiple <env>.env.ts files that pass check and generate", async () => {
+    const projectDir = await mkdtemp(
+      path.join(tmpdir(), "genenvs-import-cli-"),
+    );
+    await mkdir(path.join(projectDir, "node_modules/@atoc"), {
+      recursive: true,
+    });
+    await symlink(
+      PACKAGE_DIR,
+      path.join(projectDir, "node_modules/@atoc/genenvs"),
+      "dir",
+    );
+    await symlink(
+      path.join(PACKAGE_DIR, "node_modules/arktype"),
+      path.join(projectDir, "node_modules/arktype"),
+      "dir",
+    );
+
+    await writeFile(
+      path.join(projectDir, ".env.local"),
+      [
+        "# Service hostname",
+        "HOST=localhost",
+        "PORT=3000",
+        "DEBUG=true",
+        "API_TOKEN=local-secret-do-not-copy",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      path.join(projectDir, ".env.prod"),
+      [
+        "HOST=api.example.com",
+        "PORT=8443",
+        "DEBUG=false",
+        "API_TOKEN=prod-secret-do-not-copy",
+        "",
+      ].join("\n"),
+    );
+
+    const dryRun = await runCli([
+      "import",
+      "local=.env.local",
+      "prod=.env.prod",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+      "--dry-run",
+    ]);
+    expect(dryRun.exitCode).toBe(0);
+    expect(dryRun.stdout).toContain("Would create");
+    expect(dryRun.stdout).not.toContain("local-secret-do-not-copy");
+    expect(dryRun.stdout).not.toContain("prod-secret-do-not-copy");
+    expect(await pathExists(path.join(projectDir, "base.env.ts"))).toBe(false);
+
+    const imported = await runCli([
+      "import",
+      "local=.env.local",
+      "prod=.env.prod",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+    ]);
+    expect(imported.exitCode).toBe(0);
+    expect(await pathExists(path.join(projectDir, "base.env.ts"))).toBe(true);
+    expect(await pathExists(path.join(projectDir, "local.env.ts"))).toBe(true);
+    expect(await pathExists(path.join(projectDir, "prod.env.ts"))).toBe(true);
+
+    const prodTs = await readFile(path.join(projectDir, "prod.env.ts"), "utf8");
+    expect(prodTs).not.toContain("prod-secret-do-not-copy");
+    expect(prodTs).toContain('HOST: "api.example.com"');
+    expect(prodTs).toContain("PORT: 8443");
+    expect(prodTs).toContain("DEBUG: false");
+
+    const checked = await runCli(["check", "--cwd", projectDir]);
+    expect(checked.exitCode).toBe(0);
+    expect(checked.stdout).toContain("✓ base");
+    expect(checked.stdout).toContain("✓ local");
+    expect(checked.stdout).toContain("✓ prod");
+
+    const genProd = await runCli(
+      [
+        "generate",
+        "prod",
+        "--cwd",
+        projectDir,
+        "--secrets-yaml",
+        "-",
+        "--allow-plaintext-secrets",
+        "--no-env-comments",
+      ],
+      PACKAGE_DIR,
+      { API_TOKEN: undefined },
+      "API_TOKEN: runtime-imported-secret\n",
+    );
+    expect(genProd.exitCode).toBe(0);
+    expect(await readFile(path.join(projectDir, ".env"), "utf8")).toBe(
+      'HOST="api.example.com"\nPORT=8443\nDEBUG=false\nAPI_TOKEN="runtime-imported-secret"\n',
+    );
+
+    const multiProject = await runCli([
+      "import",
+      "local=.env.local",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api,web",
+    ]);
+    expect(multiProject.exitCode).not.toBe(0);
+    expect(multiProject.stderr).toContain(
+      "--project accepts a single project name with import",
+    );
+  });
+
+  test("import --extract-secrets-yaml - emits pure YAML on stdout that round-trips via --secrets-yaml -", async () => {
+    const projectDir = await mkdtemp(
+      path.join(tmpdir(), "genenvs-import-extract-cli-"),
+    );
+    await mkdir(path.join(projectDir, "node_modules/@atoc"), {
+      recursive: true,
+    });
+    await symlink(
+      PACKAGE_DIR,
+      path.join(projectDir, "node_modules/@atoc/genenvs"),
+      "dir",
+    );
+    await symlink(
+      path.join(PACKAGE_DIR, "node_modules/arktype"),
+      path.join(projectDir, "node_modules/arktype"),
+      "dir",
+    );
+
+    await writeFile(
+      path.join(projectDir, ".env.prod"),
+      [
+        "HOST=prod.example.com",
+        "PORT=8443",
+        "API_TOKEN=piped-secret-token",
+        'DB_PASS="pass # with $dollar"',
+        "",
+      ].join("\n"),
+    );
+
+    const imported = await runCli([
+      "import",
+      "prod=.env.prod",
+      "--cwd",
+      projectDir,
+      "--extract-secrets-yaml",
+      "-",
+    ]);
+    expect(imported.exitCode).toBe(0);
+    expect(imported.stderr).toContain("Created:");
+    expect(Bun.YAML.parse(imported.stdout)).toEqual({
+      API_TOKEN: "piped-secret-token",
+      DB_PASS: "pass # with $dollar",
+    });
+
+    const prodTs = await readFile(path.join(projectDir, "prod.env.ts"), "utf8");
+    const baseTs = await readFile(path.join(projectDir, "base.env.ts"), "utf8");
+    expect(baseTs).not.toContain("piped-secret-token");
+    expect(prodTs).not.toContain("piped-secret-token");
+
+    const regenerated = await runCli(
+      [
+        "generate",
+        "prod",
+        "--cwd",
+        projectDir,
+        "--secrets-yaml",
+        "-",
+        "--allow-plaintext-secrets",
+        "--no-env-comments",
+      ],
+      PACKAGE_DIR,
+      { API_TOKEN: undefined, DB_PASS: undefined },
+      imported.stdout,
+    );
+    expect(regenerated.exitCode).toBe(0);
+    expect(await readFile(path.join(projectDir, ".env"), "utf8")).toBe(
+      'HOST="prod.example.com"\nPORT=8443\nAPI_TOKEN="piped-secret-token"\nDB_PASS="pass # with \\$dollar"\n',
+    );
+
+    const wrongCmd = await runCli([
+      "check",
+      "--cwd",
+      projectDir,
+      "--extract-secrets-yaml",
+      "-",
+    ]);
+    expect(wrongCmd.exitCode).not.toBe(0);
+    expect(wrongCmd.stderr).toContain(
+      "--extract-secrets-yaml can only be used with import",
+    );
   });
 });

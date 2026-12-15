@@ -4,7 +4,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://github.com/pleclech/genenvs/blob/main/LICENSE)
 [![Bun >= 1.3.0](https://img.shields.io/badge/Bun-%3E%3D1.3.0-fbf0df.svg)](https://bun.sh)
 
-Type-safe environment configuration generator for [Bun](https://bun.sh). Define your schemas and environment overrides once in TypeScript with [ArkType](https://arktype.io), then validate, diff, and emit `.env`, `.yaml`, `.toml`, `.js`/`.ts`, Kubernetes YAML, or JSON manifests.
+Type-safe environment configuration generator for any stack (powered by [Bun](https://bun.sh) and [ArkType](https://arktype.io)). Define your schemas and environment overrides once in TypeScript, then validate, diff, and emit `.env`, `.yaml`, `.toml`, `.js`/`.ts`, Kubernetes YAML, or JSON manifests.
 
 ## Why genenvs?
 
@@ -24,7 +24,7 @@ base.env.ts + prod.env.ts  (ArkType schema + environment overrides)
 
 ## Installation
 
-Requires **Bun >= 1.3.0** (uses Bun-native TypeScript loading, Glob, file I/O, and process APIs; Node.js is not supported).
+Requires **Bun >= 1.3.0** to run the CLI (your target apps and services can be in any language; uses Bun-native TypeScript loading, Glob, file I/O, and process APIs, so Node.js is not supported as the CLI runtime).
 
 ```bash
 bun add @atoc/genenvs
@@ -47,6 +47,13 @@ Fastest way to scaffold a working 3-file setup (`env-examples/base.env.ts`, `loc
 
 ```bash
 bunx genenvs init
+```
+
+Already have `.env` files? Import them into typed `base.env.ts` + `<env>.env.ts` modules:
+
+```bash
+bunx genenvs import .env
+bunx genenvs import local=.env.local prod=.env.prod
 ```
 
 Or define one by hand:
@@ -175,7 +182,8 @@ sops exec-env secrets.prod.enc.yaml 'bunx genenvs exec prod --project api --allo
 bunx genenvs kubernetes prod --project api --only configmap --namespace prod
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs kubernetes prod --project api --namespace prod --allow-plaintext-secrets | kubectl apply -f -'
 
-# Or emit a JSON manifest / write files (add generated secret files to .gitignore!)
+# Or pass decrypted YAML over stdin / emit a JSON manifest / write files (add generated secret files to .gitignore!)
+sops -d secrets.prod.enc.yaml | bunx genenvs generate prod --secrets-yaml - --allow-plaintext-secrets
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs manifest prod --allow-plaintext-secrets'
 sops exec-env secrets.prod.enc.yaml 'bunx genenvs generate prod --allow-plaintext-secrets'
 ```
@@ -238,7 +246,7 @@ Schema `.describe(...)` annotations are emitted as comments across all file form
 ### Path & Write Safety
 
 - Outputs must stay inside the target directory (`--cwd`, or `--rebase <dir>` / `--rebase <dir> --flat`): no absolute paths, `..` traversal, symlinks along the destination path, duplicate destinations, prototype-control segments (`__proto__`, `constructor`, `prototype`), or overwriting `.env.ts` source files.
-- Real writes check every destination before modifying anything, write via temporary files preserving existing file modes, and roll back committed files if any write fails.
+- Real writes check every destination before modifying anything, write via temporary files preserving existing file modes (or enforcing `0600` on secret-bearing generated files), and roll back committed files if any write fails.
 
 ## CLI Reference
 
@@ -253,6 +261,7 @@ Schema `.describe(...)` annotations are emitted as comments across all file form
 | `genenvs secrets <env>` | List required secret environment variables (or verify availability with `--verify`) | Never prints secret values; `--verify` exits `1` listing all missing secrets |
 | `genenvs list` | List projects, files, and keys across `*.env.ts` (skips `base.env.ts`) | Hides raw import error messages; exits `1` on failure |
 | `genenvs init` | Scaffold `env-examples/` (`base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`) | Fails without overwriting if any target file exists |
+| `genenvs import <file \| name=file>...` | Import `.env` / `.env.example` files into `base.env.ts` + `<env>.env.ts` | Auto-detects secrets (`secretEnv`), never writes plaintext secrets into `.env.ts`; optionally extracts secrets via `--extract-secrets-yaml <path\|->` |
 
 ### Generate & Deliver
 
@@ -270,21 +279,22 @@ Run `genenvs help` (or `genenvs --help`) for inline usage. Options with values a
 | Option | Commands | Description |
 | --- | --- | --- |
 | `--cwd <path>` | All | Working directory containing `*.env.ts` modules (default: `.`) |
-| `--project <names>` | `generate`, `check`, `diff`, `docs`, `secrets`, `manifest`, `kubernetes`, `exec` | Comma-separated or repeatable project filter matching `config.project` (`"default"` if omitted) |
+| `--project <names>` | `generate`, `check`, `diff`, `docs`, `secrets`, `manifest`, `kubernetes`, `exec`, `import` | Comma-separated or repeatable project filter (single project name with `import`) |
 | `--allow-plaintext-secrets` | `generate`, `manifest`, `kubernetes`, `exec` | Permit `secret: true` fields in generated or delivered output |
 | `--secrets-json <path\|->` | `generate`, `manifest`, `kubernetes`, `exec`, `secrets` | Load secret key/value pairs in memory from a JSON file or stdin (`-`) |
 | `--secrets-yaml <path\|->` | `generate`, `manifest`, `kubernetes`, `exec`, `secrets` | Load secret key/value pairs in memory from a YAML file or stdin (`-`) |
-| `--dry-run` | `generate`, `init` | Preview outputs without writing files |
+| `--extract-secrets-yaml <path\|->` | `import` | Write detected secrets from a single imported `.env` as `0600` YAML or stdout (`-`) for piping into `sops` |
+| `--dry-run` | `generate`, `init`, `import` | Preview outputs without writing files |
 | `--disk` | `diff` | Compare rendered outputs against files on disk (supports `--rebase`, `--flat`, `--no-env-comments`) |
 | `--verify` | `secrets` | Verify required `sourceEnv` secrets are set and non-empty |
 | `--watch` | `generate` | Watch `*.env.ts` files and regenerate on changes |
 | `--format <type>` | `docs` | Output format: `md` (default), `env-example`, or `json-schema` |
 | `-v`, `--version` | Top-level | Print CLI version and exit |
-| `--rebase <path>` | `generate` | Write outputs under `<path>/.envs` instead of `--cwd` |
-| `--flat` | `generate` | Write all files directly under `<path>` with no subdirectories (requires `--rebase`) |
+| `--rebase <path>` | `generate`, `diff --disk` | Write outputs under `<path>/.envs` instead of `--cwd` (or compare against `<path>/.envs` with `diff --disk`) |
+| `--flat` | `generate`, `diff --disk` | Write/compare all files directly under `<path>` with no subdirectories (requires `--rebase`) |
 | `--only <type>` | `kubernetes` | Filter generated K8s resources: `all` (default), `configmap`, or `secret` |
 | `--namespace <name>` | `kubernetes` | Set `metadata.namespace` on generated Kubernetes resources |
-| `--no-env-comments` | `generate` | Omit generated file headers across all formats (and field comments in `.env` outputs) |
+| `--no-env-comments` | `generate`, `diff --disk` | Omit generated file headers across all formats (and field comments in `.env` outputs) |
 
 ## Programmatic API
 
@@ -300,7 +310,7 @@ Run `genenvs help` (or `genenvs --help`) for inline usage. Options with values a
 
 - `makeEnv(schema, base, ...overrides)` — Deep-merges partial overrides and validates the result against an ArkType schema (`$schema` attached).
 - `makeConfig(env, ...exports)` — Binds export targets (deduplicating `file` + `files`) and returns `{ env, paths, withEnv, setEnv }` (`withEnv` returns a new config without mutating the base; `setEnv` is deprecated).
-- `renderEnv(config, options)` — Renders all configured files in memory without touching disk and returns `readonly RenderedEnvFile[]` (`{ path, content, project, format, variables? }`, where each variable has `{ name, value, secret, sourceEnv?, description? }`). `secrets` defaults to `"error"` (pass `"redact"` or `"include"`).
+- `renderEnv(config, options)` — Renders all configured files in memory without touching disk and returns `readonly RenderedEnvFile[]` (`{ path, content, project, format, hasSecrets?, variables? }`, where each variable has `{ name, value, secret, sourceEnv?, description? }`). `secrets` defaults to `"error"` (pass `"redact"` or `"include"`).
 - `generateEnv(config, options): Promise<void>` — Writes generated files for a `config` object with path validation, temp-file staging, and rollback on failure (legacy positional overload is deprecated).
 - `generateEnvByName(options): Promise<void>` — Loads `./<envName>.env.ts` from `options.cwd ?? process.cwd()` and calls `generateEnv(...)` (legacy positional overload is deprecated).
 
@@ -331,7 +341,7 @@ api env /virtual/output/api/.env
   { name: "ENV", value: "prod", secret: false },
   { name: "DB_HOST", value: "10.0.1.10", secret: false },
   { name: "DB_PASS", value: "[REDACTED]", secret: true, sourceEnv: "DB_PASS" },
-  { name: "API_KEY", value: "[REDACTED]", secret: true, sourceEnv: "API_KEY" }
+  { name: "API_KEY", value: "[REDACTED]", secret: true, sourceEnv: "API_KEY", description: "Upstream API key" }
 ]
 ```
 
@@ -350,7 +360,7 @@ api env /virtual/output/api/.env
 
 ## Guides
 
-- [Secrets with `sops` + `age`](https://github.com/pleclech/genenvs/blob/main/docs/secrets-with-sops.md) — Step-by-step Age key setup, `.sops.yaml`, in-memory decryption, teammate onboarding, and key rotation.
+- [Secrets with `sops` + `age`](https://github.com/pleclech/genenvs/blob/main/docs/secrets-with-sops.md) — Step-by-step Age key setup, `.sops.yaml`, secret migration via `import --extract-secrets-yaml`, in-memory decryption, team local overrides (`local.env.ts` + `local.override.env.ts`), and key rotation.
 - [Delivery Adapters](https://github.com/pleclech/genenvs/blob/main/docs/delivery-adapters.md) — Production patterns for Docker/systemd (`exec`), Kubernetes (`kubernetes`), Ansible RAM-backed extra-vars (`renderEnv` + `/dev/shm`), and static files (`generate`).
 
 ## Development

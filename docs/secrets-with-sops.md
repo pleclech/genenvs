@@ -54,6 +54,14 @@ API_KEY: another-secret-api-key
 
 `sops` encrypts every value on save while keeping the key names readable in Git diffs.
 
+Or migrate directly from an existing `.env.prod` without leaving extra plaintext copies on disk:
+
+```bash
+cd envs
+bunx genenvs import prod=../.env.prod --extract-secrets-yaml - \
+  | sops -e --input-type yaml --output-type yaml /dev/stdin > secrets.prod.enc.yaml
+```
+
 ## 4. Reference Secrets in `*.env.ts`
 
 ```ts
@@ -123,7 +131,42 @@ If `DB_PASS` is missing or empty when `--allow-plaintext-secrets` is used, `gene
 Error: prod: required secret environment variable <DB_PASS> for field <db.pass> is not set
 ```
 
-## 7. Team Onboarding & Key Rotation
+## 7. Team Local Development (Shared Defaults + Personal Overrides)
+
+Separate shared team local defaults from machine-specific overrides so every developer stays in sync without editing committed environment files for local quirks:
+
+| Layer | Committed to Git? | Contents |
+| --- | --- | --- |
+| `base.env.ts` + `local.env.ts` | Yes | Schema, standard team local defaults, and `secretEnv(...)` bindings |
+| `secrets.local.enc.yaml` | Yes (encrypted) | Shared local/dev secrets encrypted with `sops` + `age` |
+| `*.override.env.ts` | No (`.gitignore`) | Machine-specific ports, paths, or personal overrides |
+
+1. Add `*.override.env.ts` to `.gitignore`.
+2. When a developer needs machine-specific values, inherit from `localEnv` in `envs/local.override.env.ts`:
+
+```ts
+// envs/local.override.env.ts (gitignored)
+import { makeEnv } from "@atoc/genenvs";
+import { EnvSchema, config as localConfig, localEnv } from "./local.env";
+
+const myEnv = makeEnv(EnvSchema, localEnv, {
+  database: { port: 5433 },
+});
+
+export const config = localConfig.withEnv(myEnv);
+```
+
+3. Use a single `package.json` script that defaults to `local` and honors `GENENVS_ENV=local.override`:
+
+```json
+{
+  "scripts": {
+    "dev": "sops -d envs/secrets.local.enc.yaml | bunx genenvs exec ${GENENVS_ENV:-local} --cwd envs --secrets-yaml - --allow-plaintext-secrets -- bun run start"
+  }
+}
+```
+
+## 8. Team Onboarding & Key Rotation
 
 To grant a new teammate or CI runner access to existing secret files:
 
