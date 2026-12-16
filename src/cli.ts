@@ -40,7 +40,7 @@ import type {
 } from "./types";
 import { serializeYamlObject } from "./yaml";
 
-export const VERSION = "2.5.0";
+export const VERSION = "2.5.1";
 
 export function isCompiledBinaryEntryPath(
   entryPath: string | undefined = process.argv[1],

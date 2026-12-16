@@ -34,7 +34,7 @@ sops -d envs/secrets.prod.enc.yaml \
 
 ```dockerfile
 # Pin to a release tag from GitHub Releases
-ARG GENENVS_VERSION=2.5.0
+ARG GENENVS_VERSION=2.5.1
 ARG TARGETARCH=amd64
 # Download and verify the pinned standalone binary from GitHub Releases (supports amd64/arm64, no Bun needed)
 RUN case "${TARGETARCH}" in amd64) arch="x64" ;; arm64) arch="arm64" ;; *) echo "Unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; esac \

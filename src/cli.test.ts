@@ -1486,7 +1486,7 @@ export const config = makeConfig(
     for (const versionArg of ["--version", "-v", "version"]) {
       const versionResult = await runCli([versionArg]);
       expect(versionResult.exitCode).toBe(0);
-      expect(versionResult.stdout.trim()).toBe("2.5.0");
+      expect(versionResult.stdout.trim()).toBe("2.5.1");
     }
 
     const dryRunCheck = await runCli(["check", "--dry-run"]);

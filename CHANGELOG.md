@@ -4,6 +4,14 @@ All notable changes to `@atoc/genenvs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.5.1]
+
+### Fixed
+- Serialize `Date` values as ISO-8601 strings in `.env` files and `RenderedEnvVariable` collection instead of empty objects, and reject invalid (`NaN`) `Date` values.
+
+### Documentation
+- Added [Custom Types & Serialization](./docs/api.md#custom-types--serialization) in `docs/api.md` (and linked it from `README.md`), covering built-in ArkType keywords, `.narrow(...)`/`.pipe(...)` custom validators, custom class serialization rules, and standalone-binary-friendly file organization.
+
 ## [2.5.0]
 
 ### Added
