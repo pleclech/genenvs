@@ -113,6 +113,9 @@ DB_PASS="local-dev-pass" API_KEY="tok_local_123" \
 
 Pass a flat `KEY: value` map matching your `secretEnv("VAR_NAME")` names (e.g., `DB_PASS`, not schema dot-paths like `db.pass`) without polluting your outer shell environment. The three loader flags are mutually exclusive; pass at most one per invocation (prefer `--secrets-yaml` or `--secrets-json` if secret values contain both `"` and `$`, since generated `.env` files escape `$` for Bun's `.env` loader):
 
+> [!NOTE]
+> Unlike `<env>` (which always maps by convention to `<cwd>/<env>.env.ts`), secret files are **never auto-discovered**. All three `--secrets-*` flags are optional (omit them to use `process.env`), and when you pass one you must specify `<path|->` explicitly — `.secrets.local.yaml` and `.secrets.prod.env` below are just example filenames so `genenvs` never silently loads a stray file on disk.
+
 ```yaml
 # .secrets.local.yaml (gitignored)
 DB_PASS: super-secret-local-password

@@ -311,7 +311,10 @@ When your runtime expects generated files (`.env`, `.yaml`, `.toml`, `.js`/`.ts`
 # Write only non-secret frontend config (no sops key needed)
 bunx genenvs generate prod --project web
 
-# Write all configs including secrets into a clean output folder (--rebase resolves relative to your current directory)
+# Write under ./dist preserving configured dirs (--out-dir resolves relative to current directory)
+bunx genenvs generate prod --out-dir ./dist
+
+# Or write all flattened files including secrets into ./dist (--rebase + --flat)
 sops exec-env envs/secrets.prod.enc.yaml \
   'bunx genenvs generate prod --rebase ./dist --flat --allow-plaintext-secrets'
 ```

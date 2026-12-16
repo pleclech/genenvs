@@ -186,8 +186,8 @@ DATABASE_NAME="myapp"
 Write `.env` to your **repo root**, write inside `envs/`, or inject variables straight into a process in memory:
 
 ```bash
-# Write .env at the repo root (--rebase resolves relative to your current directory)
-bunx genenvs generate local --rebase . --flat
+# Write .env at the repo root (--out-dir resolves relative to your current directory)
+bunx genenvs generate local --out-dir .
 
 # Or write beside the module (envs/.env)
 bunx genenvs generate local
@@ -204,7 +204,10 @@ See [Secrets](#secrets) when you are ready to add your first secret.
 - **File naming:** Name environments `<env>.env.ts` (each must `export const config`). Reserve `base.env.ts` for shared schemas/defaults (it must also `export const config` so `check` can validate it, and is skipped by `list` and `diff --all --disk`).
 - **Nested defaults (`{}`):** Pass `{}` for nested objects whose fields all have defaults (e.g., `database: {}`) so ArkType populates them instead of reporting a missing key.
 - **Output selection & targets (`keys`):** `keys` takes leading-dot schema paths (e.g., `keys: [".database"]`); only listed paths are emitted. `exec` and `kubernetes` read `file: ".env"` targets, while `generate` writes `.env`, `.yaml`/`.yml`, `.toml`, and `.js`/`.ts`.
-- **Output paths & `--rebase`:** `dirs` resolves relative to `--cwd` without `..` traversal. `--rebase <path>` always resolves relative to your current directory, so `--rebase . --flat` writes directly to the repo root whether `./envs` is auto-discovered or `--cwd` is passed.
+- **Output paths (`--out-dir`, `--rebase`, `--flat`):** `dirs` in `makeConfig(...)` resolves relative to `--cwd` without `..` traversal. `--out-dir <path>` and `--rebase <path>` always resolve relative to your current directory (whether `./envs` is auto-discovered or `--cwd` is passed):
+  - `--out-dir <path>`: preserves `dirs` directly under `<path>/<dirs>/<file>` with no `.envs/` wrapper (e.g. `genenvs generate prod --out-dir .` writes `apps/api/.env` and `apps/web/.env` from `./envs/prod.env.ts`).
+  - `--rebase <path>`: isolates the tree under `<path>/.envs/<dirs>/<file>`.
+  - `--flat` *(with `--out-dir` or `--rebase`)*: strips subdirectories and writes `<path>/<file>` (e.g. `--rebase ./dist --flat` writes `./dist/.env`).
 
 #### Env Helper Cheat Sheet
 
@@ -305,14 +308,14 @@ Store your modules in `envs/` (auto-discovered from your repo root without `--cw
 {
   "scripts": {
     "env:check": "genenvs check",
-    "env:diff": "genenvs diff local --disk --rebase . --flat",
-    "env:generate": "genenvs generate local --rebase . --flat",
+    "env:diff": "genenvs diff local --disk --out-dir .",
+    "env:generate": "genenvs generate local --out-dir .",
     "dev": "genenvs exec local -- bun run start"
   }
 }
 ```
 
-*(If your workflow gives each environment its own committed output path inside `envs/`, use `"env:diff": "genenvs diff --all --disk"` in CI; `init`'s starter files all write `.env`, so use `genenvs diff local --disk --rebase . --flat`.)*
+*(If your workflow gives each environment its own committed output path inside `envs/`, use `"env:diff": "genenvs diff --all --disk"` in CI; `init`'s starter files all write `.env`, so use `genenvs diff local --disk --out-dir .`.)*
 
 ## Secrets
 
@@ -370,7 +373,8 @@ bunx genenvs diff stage prod
 At deploy time, `genenvs exec` reads `.env` targets from your schema and injects decrypted secrets into child process memory. Use a gitignored `--secrets-yaml` file locally, CI platform secret injection, or `sops` + `age` (see [Managing Secrets](https://github.com/pleclech/genenvs/blob/main/docs/secrets.md) for Vault, AWS, 1Password, Bitwarden, KeePassXC, and team overrides):
 
 > [!TIP]
-> Avoid typing production secret values inline on your shell command line (`DB_PASS="..."`), where they can be saved to shell history; inject them from CI secrets, a local gitignored `--secrets-yaml` file, or `sops`. Keys in `--secrets-yaml` / `--secrets-json` / `--secrets-env` must be **flat** `VAR_NAME: value` pairs matching `secretEnv("VAR_NAME")` (e.g. `DB_PASS`, not nested `db.pass`).
+> Unlike `<env>` (which resolves `<cwd>/<env>.env.ts` by convention, e.g. `prod` → `envs/prod.env.ts`), `--secrets-yaml`, `--secrets-json`, and `--secrets-env` are **optional** and **never auto-discovered**: omit them to read `secretEnv(...)` from `process.env` (such as CI secrets or `sops exec-env`), or pass an explicit `<path|->` (file path or `-` for stdin; `.secrets.prod.yaml` below is just an example filename).
+> Avoid typing production secret values inline on your shell command line (`DB_PASS="..."`), where they can be saved to shell history. Keys in `--secrets-yaml` / `--secrets-json` / `--secrets-env` must be **flat** `VAR_NAME: value` pairs matching `secretEnv("VAR_NAME")` (e.g. `DB_PASS`, not nested `db.pass`).
 
 ```yaml
 # .secrets.prod.yaml (gitignored; flat KEY: value pairs)
@@ -465,7 +469,7 @@ Schema `.describe(...)` annotations are emitted as comments across all file form
 
 ### Path & Write Safety
 
-- Outputs must stay inside the target directory (`--cwd`, or `--rebase <dir>` / `--rebase <dir> --flat`): no absolute paths, `..` traversal, symlinks along the destination path, duplicate destinations, unsafe JavaScript object keys such as `__proto__`, `constructor`, or `prototype`, or overwriting `.env.ts` source files.
+- Outputs must stay inside the target directory (`--cwd`, `--out-dir <dir>`, or `--rebase <dir>` / `--flat`): no absolute paths or `..` traversal in `makeConfig(...)`, no symlinks along the destination path, duplicate destinations, unsafe JavaScript object keys such as `__proto__`, `constructor`, or `prototype`, or overwriting `.env.ts` source files.
 - Real writes check every destination before modifying anything, stage through temporary files preserving existing file modes (or enforcing `0600` permissions on secret-bearing files), and roll back committed files if any write fails.
 
 ## CLI & Guides
@@ -474,7 +478,7 @@ Schema `.describe(...)` annotations are emitted as comments across all file form
 | --- | --- |
 | **Start & Discover** | [`init`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-init-dir) · [`import`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-import-file--namefile) (`--extract-secrets-yaml`) · [`list`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-list) |
 | **Validate & Inspect** | [`check`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-check) · [`diff`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-diff) / [`diff --disk`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-diff-env---disk-and-genenvs-diff---all---disk) · [`explain`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-explain-env-key) · [`docs`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-docs-env) |
-| **Generate & Run** | [`generate`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-generate-env) (`--dry-run`, `--watch`, `--rebase`, `--flat`, `--no-env-comments`) · [`exec`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-exec-env----command) |
+| **Generate & Run** | [`generate`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-generate-env) (`--dry-run`, `--watch`, `--out-dir`, `--rebase`, `--flat`, `--no-env-comments`) · [`exec`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-exec-env----command) |
 | **Secrets & Delivery** | [`secrets`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-secrets-env) (`--verify`) · [`manifest`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-manifest-env) · [`kubernetes`](https://github.com/pleclech/genenvs/blob/main/docs/cli-reference.md#genenvs-kubernetes-env) (`ConfigMap` / `Secret` / `ExternalSecret`) |
 
 Run `genenvs --help` (`-h`), `genenvs <command> --help` (or `genenvs help <command>`), or `genenvs --version` (`-v`) for inline usage. See the dedicated guides for complete examples, flags, and troubleshooting:
@@ -505,7 +509,7 @@ See the full SDK reference and `ExportConfig` table in [Programmatic API](https:
 
 1. **Validate schemas without secrets:** `bunx genenvs check`
 2. **Verify required secrets exist in CI/deploy env:** `bunx genenvs secrets prod --verify`
-3. **Catch drift in committed outputs (if using `generate`):** `bunx genenvs diff local --disk --rebase . --flat` *(or `diff --all --disk` when each env writes to its own path)*
+3. **Catch drift in committed outputs (if using `generate`):** `bunx genenvs diff local --disk --out-dir .` *(or `diff --all --disk` when each env writes to its own path)*
 4. **Deliver secrets in memory & keep generated files gitignored:** `bunx genenvs exec prod --project api --allow-plaintext-secrets -- ...`
 
 ## Development

@@ -208,6 +208,7 @@ const KUBERNETES_SUBDOMAIN_PATTERN =
 const VALUE_OPTIONS = new Set([
   "--cwd",
   "--project",
+  "--out-dir",
   "--rebase",
   "--only",
   "--namespace",
@@ -232,6 +233,7 @@ type CliOptions = {
   cwdExplicit: boolean;
   noEnvComments: boolean;
   projects?: string[];
+  outDir?: string;
   rebase?: string;
   flat: boolean;
   only?: KubernetesResourceFilter;
@@ -2801,16 +2803,18 @@ async function watchAndGenerate(
       continue;
     }
     if (arg.startsWith("--cwd=")) continue;
-    if (arg === "--rebase") {
+    if (arg === "--rebase" || arg === "--out-dir") {
       childArgs.push(arg);
       if (i + 1 < rawArgs.length) {
         childArgs.push(path.resolve(rebaseBaseDir, rawArgs[++i]));
       }
       continue;
     }
-    if (arg.startsWith("--rebase=")) {
-      const value = arg.slice("--rebase=".length);
-      childArgs.push(`--rebase=${path.resolve(rebaseBaseDir, value)}`);
+    if (arg.startsWith("--rebase=") || arg.startsWith("--out-dir=")) {
+      const eqIdx = arg.indexOf("=");
+      const flag = arg.slice(0, eqIdx);
+      const value = arg.slice(eqIdx + 1);
+      childArgs.push(`${flag}=${path.resolve(rebaseBaseDir, value)}`);
       continue;
     }
     if (
@@ -3147,8 +3151,9 @@ Options:
   Generate & Diff:
     --dry-run              Preview without writing files (generate, init, import)
     --watch                Watch *.env.ts files and regenerate on changes (generate)
-    --rebase <path>        Output root for generated files or disk diff (resolves relative to current dir)
-    --flat                 Write/compare files directly under --rebase (requires --rebase)
+    --out-dir <path>       Write/compare outputs under <path>/<dirs>/<file> (resolves relative to current dir)
+    --rebase <path>        Write/compare outputs under <path>/.envs/<dirs>/<file> (resolves relative to current dir)
+    --flat                 Flatten outputs directly under --out-dir or --rebase (requires one of them)
     --no-env-comments      Omit generated headers and .env field comments (generate, diff --disk)
     --disk                 Compare rendered files against files on disk (diff)
     --all                  Compare every environment against disk (diff --disk)
@@ -3190,8 +3195,9 @@ Render and write configured output files (.env, .yaml/.yml, .toml, .js/.ts) for 
 Options:
   --dry-run                Preview rendered files on stdout without writing to disk
   --watch                  Watch *.env.ts files and regenerate on changes (no stdin secrets)
-  --rebase <path>          Write outputs under <path>/.envs (resolves relative to current dir)
-  --flat                   Write directly under --rebase <path> (requires --rebase)
+  --out-dir <path>         Write outputs under <path>/<dirs>/<file> (resolves relative to current dir)
+  --rebase <path>          Write outputs under <path>/.envs/<dirs>/<file> (resolves relative to current dir)
+  --flat                   Flatten outputs directly under --out-dir or --rebase (requires one of them)
   --no-env-comments        Omit generated headers and .env field comments
   --allow-plaintext-secrets
                            Permit writing secret fields (enforces 0600 mode on secret files)
@@ -3205,7 +3211,8 @@ Options:
 Examples:
   genenvs generate local --dry-run
   genenvs generate local --watch
-  genenvs generate prod --rebase ./dist --flat --no-env-comments
+  genenvs generate prod --out-dir .
+  genenvs generate prod --project api --rebase ./dist --flat --no-env-comments
   sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs generate prod --allow-plaintext-secrets'
 `,
   check: `
@@ -3237,8 +3244,9 @@ have not drifted from *.env.ts definitions. Exits 0 when identical, 1 when diffe
 Options:
   --disk                   Compare rendered output against previously generated files on disk
   --all                    Check every <env>.env.ts against disk (requires --disk)
-  --rebase <path>          Compare against outputs under <path>/.envs (with --disk; resolves relative to current dir)
-  --flat                   Compare directly under --rebase <path> (requires --rebase, --disk)
+  --out-dir <path>         Compare against <path>/<dirs>/<file> (with --disk; resolves relative to current dir)
+  --rebase <path>          Compare against <path>/.envs/<dirs>/<file> (with --disk; resolves relative to current dir)
+  --flat                   Flatten targets directly under --out-dir or --rebase (requires one of them, --disk)
   --no-env-comments        Match outputs generated with --no-env-comments (with --disk)
   --project <name>         Filter to project(s) (comma-separated or repeatable)
   --cwd <path>             Directory containing *.env.ts modules (default: ., auto-detects ./envs)
@@ -3609,6 +3617,9 @@ function parseCliArgs(args: string[]): CliCommand {
         projects.push(...items);
         break;
       }
+      case "--out-dir":
+        options.outDir = readOptionValue("--out-dir requires a directory path");
+        break;
       case "--rebase":
         options.rebase = readOptionValue("--rebase requires a directory path");
         break;
@@ -3837,6 +3848,18 @@ function parseCliArgs(args: string[]): CliCommand {
     throw new Error("--watch cannot be used with stdin secrets (-)");
   }
 
+  if (options.outDir !== undefined && options.rebase !== undefined) {
+    throw new Error("--out-dir and --rebase cannot be used together");
+  }
+
+  if (
+    command !== "generate" &&
+    !(command === "diff" && options.disk) &&
+    options.outDir !== undefined
+  ) {
+    throw new Error("--out-dir can only be used with generate or diff --disk");
+  }
+
   if (
     command !== "generate" &&
     !(command === "diff" && options.disk) &&
@@ -3855,9 +3878,9 @@ function parseCliArgs(args: string[]): CliCommand {
     );
   }
 
-  // Validate that --flat is only used with --rebase
-  if (options.flat && !options.rebase) {
-    throw new Error("--flat can only be used with --rebase");
+  // Validate that --flat is only used with --out-dir or --rebase
+  if (options.flat && !options.outDir && !options.rebase) {
+    throw new Error("--flat can only be used with --out-dir or --rebase");
   }
 
   if (command !== "diff" && options.disk) {
@@ -4246,41 +4269,37 @@ export async function runCli() {
       }
     }
 
-    // Validate rebase directory if specified
+    // Validate --out-dir / --rebase directory if specified
+    let resolvedOutputRoot: string | undefined;
+    const rawTargetRoot = command.options.outDir ?? command.options.rebase;
     if (
       (command.name === "generate" ||
         (command.name === "diff" && command.options.disk)) &&
-      command.options.rebase
+      rawTargetRoot !== undefined
     ) {
       // get absolute path
-      const rebaseDir = path.resolve(rebaseBaseDir, command.options.rebase);
+      const targetDir = path.resolve(rebaseBaseDir, rawTargetRoot);
 
       // Reject existing files or symlinked ancestors, but let generation create
       // directories only after the complete export plan has passed validation.
-      await assertNoSymlinkedAncestors(
-        rebaseBaseDir,
-        rebaseDir,
-        command.options.rebase,
-      );
+      await assertNoSymlinkedAncestors(rebaseBaseDir, targetDir, rawTargetRoot);
       try {
-        const rebaseStat = await lstat(rebaseDir);
-        if (rebaseStat.isSymbolicLink()) {
-          throw new Error(
-            `Path must not be a symbolic link: ${command.options.rebase}`,
-          );
+        const targetStat = await lstat(targetDir);
+        if (targetStat.isSymbolicLink()) {
+          throw new Error(`Path must not be a symbolic link: ${rawTargetRoot}`);
         }
-        if (!rebaseStat.isDirectory()) {
-          throw new Error(`Path is not a directory: ${command.options.rebase}`);
+        if (!targetStat.isDirectory()) {
+          throw new Error(`Path is not a directory: ${rawTargetRoot}`);
         }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
 
-      const envDir = command.options.flat
-        ? rebaseDir
-        : path.join(rebaseDir, ".envs");
-      if (!command.options.flat) {
-        await assertNoSymlinkedAncestors(rebaseDir, envDir, envDir);
+      const useEnvsSubdir =
+        command.options.rebase !== undefined && !command.options.flat;
+      const envDir = useEnvsSubdir ? path.join(targetDir, ".envs") : targetDir;
+      if (useEnvsSubdir) {
+        await assertNoSymlinkedAncestors(targetDir, envDir, envDir);
         try {
           const envDirStat = await lstat(envDir);
           if (envDirStat.isSymbolicLink()) {
@@ -4293,7 +4312,7 @@ export async function runCli() {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
       }
-      command.options.rebase = envDir;
+      resolvedOutputRoot = envDir;
       if (command.name === "generate" && !command.options.watch) {
         console.log(`Output directory set to: ${envDir}`);
       }
@@ -4316,7 +4335,7 @@ export async function runCli() {
           );
         } else {
           const envName = command.args[0];
-          const baseDir = command.options.rebase ?? process.cwd();
+          const baseDir = resolvedOutputRoot ?? process.cwd();
           const { config, modulePath } = await loadEnvironmentForCli(
             envName,
             process.cwd(),
@@ -4351,7 +4370,7 @@ export async function runCli() {
           command.options.disk && command.options.all
             ? await diffAllEnvironmentsAgainstDisk(
                 process.cwd(),
-                command.options.rebase ?? process.cwd(),
+                resolvedOutputRoot ?? process.cwd(),
                 command.options.projects,
                 command.options.noEnvComments,
                 command.options.flat,
@@ -4360,7 +4379,7 @@ export async function runCli() {
               ? await diffEnvironmentAgainstDisk(
                   command.args[0],
                   process.cwd(),
-                  command.options.rebase ?? process.cwd(),
+                  resolvedOutputRoot ?? process.cwd(),
                   command.options.projects,
                   command.options.noEnvComments,
                   command.options.flat,

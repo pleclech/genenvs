@@ -2968,9 +2968,7 @@ export const config = makeConfig(
     expect(init.stdout).toContain("bunx genenvs check");
     expect(init.stdout).not.toContain("bunx genenvs check --cwd");
     expect(init.stdout).toContain("bunx genenvs diff local prod");
-    expect(init.stdout).toContain(
-      "bunx genenvs generate local --rebase . --flat",
-    );
+    expect(init.stdout).toContain("bunx genenvs generate local --out-dir .");
     expect(init.stdout).toContain("bunx genenvs exec local");
 
     const baseContent = await readFile(
@@ -3001,7 +2999,7 @@ export const config = makeConfig(
       "bunx genenvs diff local prod --cwd env-examples",
     );
     expect(customInit.stdout).toContain(
-      "bunx genenvs generate local --cwd env-examples --rebase . --flat",
+      "bunx genenvs generate local --cwd env-examples --out-dir .",
     );
     expect(customInit.stdout).toContain(
       "bunx genenvs exec local --cwd env-examples",
@@ -3153,7 +3151,7 @@ export const config = makeConfig(
     expect(initDefault.stdout).toContain("bunx genenvs check");
     expect(initDefault.stdout).not.toContain("bunx genenvs check --cwd");
     expect(initDefault.stdout).toContain(
-      "bunx genenvs generate local --rebase . --flat",
+      "bunx genenvs generate local --out-dir .",
     );
 
     for (const file of [
@@ -3169,7 +3167,7 @@ export const config = makeConfig(
     expect(initCustom.exitCode).toBe(0);
     expect(initCustom.stdout).toContain("bunx genenvs check --cwd custom-envs");
     expect(initCustom.stdout).toContain(
-      "bunx genenvs generate local --cwd custom-envs --rebase . --flat",
+      "bunx genenvs generate local --cwd custom-envs --out-dir .",
     );
     expect(
       await pathExists(path.join(repoRoot, "custom-envs", "base.env.ts")),
@@ -3439,7 +3437,7 @@ export const config = makeConfig(
       "bunx genenvs check --cwd packages/api/envs",
     );
     expect(initNested.stdout).toContain(
-      "bunx genenvs generate local --cwd packages/api/envs --rebase . --flat",
+      "bunx genenvs generate local --cwd packages/api/envs --out-dir .",
     );
     expect(initNested.stdout).not.toContain("   bunx genenvs check\n");
   });
@@ -5357,5 +5355,98 @@ export const config = makeConfig(env, {
     expect(parsed.properties?.tupRoot?.additionalProperties?.writeOnly).toBe(
       true,
     );
+  });
+
+  test("supports --out-dir on generate and diff --disk without .envs wrapper and enforces safety rules", async () => {
+    const repoDir = await mkdtemp(path.join(tmpdir(), "genenvs-cli-outdir-"));
+    const envsDir = path.join(repoDir, "envs");
+    await mkdir(envsDir, { recursive: true });
+    await writeFile(
+      path.join(envsDir, "prod.env.ts"),
+      [
+        'import { type } from "arktype";',
+        'import { makeConfig, makeEnv } from "@atoc/genenvs";',
+        "const Schema = type({",
+        '  api: { port: type("number").default(3001) },',
+        '  web: { port: type("number").default(3000) },',
+        "});",
+        "export const config = makeConfig(",
+        "  makeEnv(Schema, { api: {}, web: {} }),",
+        '  { file: ".env", dirs: ["apps/api"], keys: [".api"], project: "api" },',
+        '  { file: ".env", dirs: ["apps/web"], keys: [".web"], project: "web" },',
+        ");",
+      ].join("\n"),
+    );
+
+    const genRes = await runCli(
+      ["generate", "prod", "--out-dir", "."],
+      repoDir,
+    );
+    expect(genRes.exitCode).toBe(0);
+    expect(await pathExists(path.join(repoDir, ".envs"))).toBe(false);
+    expect(
+      await readFile(path.join(repoDir, "apps", "api", ".env"), "utf8"),
+    ).toContain("API_PORT=3001");
+    expect(
+      await readFile(path.join(repoDir, "apps", "web", ".env"), "utf8"),
+    ).toContain("WEB_PORT=3000");
+
+    const cleanDiff = await runCli(
+      ["diff", "prod", "--disk", "--out-dir", "."],
+      repoDir,
+    );
+    expect(cleanDiff.exitCode).toBe(0);
+
+    await writeFile(
+      path.join(repoDir, "apps", "api", ".env"),
+      "API_PORT=9999\n",
+    );
+    const driftDiff = await runCli(
+      ["diff", "prod", "--disk", "--out-dir=."],
+      repoDir,
+    );
+    expect(driftDiff.exitCode).toBe(1);
+    expect(driftDiff.stdout).toContain("-API_PORT=9999");
+
+    const flatRes = await runCli(
+      [
+        "generate",
+        "prod",
+        "--project",
+        "api",
+        "--out-dir",
+        "flat-out",
+        "--flat",
+      ],
+      repoDir,
+    );
+    expect(flatRes.exitCode).toBe(0);
+    expect(
+      await readFile(path.join(repoDir, "flat-out", ".env"), "utf8"),
+    ).toContain("API_PORT=3001");
+
+    const conflict = await runCli(
+      ["generate", "prod", "--out-dir", ".", "--rebase", "./dist"],
+      repoDir,
+    );
+    expect(conflict.exitCode).toBe(1);
+    expect(conflict.stderr).toContain("cannot be used together");
+
+    const unsupported = await runCli(["check", "--out-dir", "."], repoDir);
+    expect(unsupported.exitCode).toBe(1);
+    expect(unsupported.stderr).toContain(
+      "--out-dir can only be used with generate or diff --disk",
+    );
+
+    const realTarget = path.join(repoDir, "real-out");
+    const symTarget = path.join(repoDir, "sym-out");
+    await mkdir(realTarget, { recursive: true });
+    await symlink(realTarget, symTarget);
+    const symRes = await runCli(
+      ["generate", "prod", "--out-dir", "sym-out"],
+      repoDir,
+    );
+    expect(symRes.exitCode).toBe(1);
+    expect(symRes.stderr).toContain("symbolic link");
   });
 });

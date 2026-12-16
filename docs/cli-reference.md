@@ -19,7 +19,7 @@ Jump to: [Global Options](#conventions--global-options) · [Options Index](#opti
 
 - **Syntax:** Options with values accept both `--flag value` and `--flag=value`.
 - **Module discovery:** When `--cwd` is omitted and the current directory has no `*.env.ts` files, `genenvs` automatically checks `./envs` and uses it if `./envs/*.env.ts` exists. `base.env.ts` is reserved for shared schemas/defaults (it must still `export const config` so `genenvs check` can validate it). Examples below assume `./envs/*.env.ts`, so `--cwd` is omitted; pass `--cwd <path>` when your modules live elsewhere.
-- **`--rebase` base path:** `--rebase <path>` always resolves relative to your current working directory (so `--rebase . --flat` always writes to the repo root, whether `./envs` is auto-discovered or `--cwd <dir>` is passed explicitly).
+- **Output root base path (`--out-dir`, `--rebase`):** Both `--out-dir <path>` and `--rebase <path>` resolve relative to your current working directory (whether `./envs` is auto-discovered or `--cwd <dir>` is passed explicitly). Use `--out-dir <path>` to write `<path>/<dirs>/<file>` directly (great for monorepos with `./envs`), `--rebase <path>` to isolate under `<path>/.envs/<dirs>/<file>`, or add `--flat` to write `<path>/<file>` directly.
 
 | Exit Code | Meaning |
 | --- | --- |
@@ -227,11 +227,14 @@ Output:
 
 - Redacts `.env` secret keys read from disk before diffing (including removed/renamed disk keys matching secret heuristics); refuses secret-bearing non-`.env` files on disk (to check drift on other formats when secrets exist, filter non-secret targets with `--project <name>` or compare environments in memory with `genenvs diff <left> <right>`).
 - `--all` checks every `<env>.env.ts` (automatically skipping `base.env.ts` and `*.override.env.ts`).
-- **Flags:** `--disk`, `--all`, `--rebase <path>`, `--flat`, `--no-env-comments`, `--cwd <path>`, `--project <name>`
+- **Flags:** `--disk`, `--all`, `--out-dir <path>`, `--rebase <path>`, `--flat`, `--no-env-comments`, `--cwd <path>`, `--project <name>`
 
 ```bash
 # Check prod.env.ts against the files previously generated for prod
 bunx genenvs diff prod --disk
+
+# Check monorepo outputs generated from ./envs with --out-dir .
+bunx genenvs diff prod --disk --out-dir .
 
 # Check all environments in CI (e.g., if generated under ./dist with --flat)
 bunx genenvs diff --all --disk --rebase ./dist --flat --no-env-comments
@@ -352,8 +355,9 @@ DB_PORT=5432
 | --- | --- |
 | `--dry-run` | Preview rendered file contents on stdout without writing to disk (`[REDACTED]` for secrets) |
 | `--watch` | Watch `*.env.ts` files and regenerate automatically on changes (cannot combine with stdin `--secrets-* -`) |
+| `--out-dir <path>` | Resolve `<path>` relative to your current directory and write directly under `<path>/<dirs>/<file>` (no `.envs` prefix; mutually exclusive with `--rebase`) |
 | `--rebase <path>` | Resolve `<path>` relative to your current directory and write under `<path>/.envs/<dirs>/<file>` |
-| `--flat` | Write all files directly under `<path>/<file>` with no `.envs` or `dirs` subdirectories (requires `--rebase`; rejects duplicate destinations) |
+| `--flat` | Write all files directly under `<path>/<file>` with no `.envs` or `dirs` subdirectories (requires `--out-dir` or `--rebase`; rejects duplicate destinations) |
 | `--no-env-comments` | Omit generated timestamp headers across all formats and `.describe()` field comments in `.env` files |
 | `--allow-plaintext-secrets` | Permit writing fields marked `secret: true` (enforces `0600` file mode on secret-bearing files) |
 
@@ -365,6 +369,9 @@ bunx genenvs generate prod --dry-run
 
 # Watch mode during local development (load secrets from a file if needed, not stdin)
 bunx genenvs generate local --watch
+
+# Write ./apps/api/.env and ./apps/web/.env from ./envs/prod.env.ts (preserving dirs)
+bunx genenvs generate prod --out-dir .
 
 # Rebase into ./dist/.envs/<dirs>/<file> vs ./dist/<file> (--flat)
 bunx genenvs generate prod --project api --rebase ./dist
@@ -591,12 +598,13 @@ See [Delivery Adapters](./delivery-adapters.md#2-kubernetes-genenvs-kubernetes) 
 | `--disk` | [`diff`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Compare rendered files against previously generated files on disk |
 | `--dry-run` | [`generate`](#genenvs-generate-env), [`init`](#genenvs-init-dir), [`import`](#genenvs-import-file--namefile) | Preview rendered or scaffolded files without writing to disk |
 | `--extract-secrets-yaml <path\|->` | [`import`](#genenvs-import-file--namefile) | Emit detected secrets as `0600` YAML or stdout (`-`) during single-file `import` |
-| `--flat` | [`generate`](#genenvs-generate-env), [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Write/compare files directly under `--rebase <path>` with no subdirectories |
+| `--flat` | [`generate`](#genenvs-generate-env), [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Write/compare files directly under `--out-dir <path>` or `--rebase <path>` with no subdirectories |
 | `--format <type>` | [`docs`](#genenvs-docs-env) | Output format: `md` *(default)*, `env-example`, or `json-schema` |
 | `-h`, `--help` / `help [command]` | [Top-level](#conventions--global-options) | Show global usage or command-specific help (`genenvs <command> --help`) |
 | `--namespace <name>` | [`kubernetes`](#genenvs-kubernetes-env) | Set `metadata.namespace` on generated resources |
 | `--no-env-comments` | [`generate`](#genenvs-generate-env), [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Omit generated timestamp headers across formats and `.env` field comments |
 | `--only <mode>` | [`kubernetes`](#genenvs-kubernetes-env) | Emit `all` *(default)*, `configmap`, `secret`, `external-secret`, or `gitops` |
+| `--out-dir <path>` | [`generate`](#genenvs-generate-env), [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Write/compare outputs directly under `<path>/<dirs>/<file>` instead of `--cwd` |
 | `--project <name>` | All except `init`, `list`, `help`, `version` | Filter to project(s) (`import` max 1; rejected on `docs --format json-schema`) |
 | `--rebase <path>` | [`generate`](#genenvs-generate-env), [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Write/compare outputs under `<path>/.envs` instead of `--cwd` |
 | `--remote-key-prefix <prefix>` | [`kubernetes`](#genenvs-kubernetes-env) | `remoteRef.key` prefix, default `<env>/<project>` (only with `--only external-secret` or `gitops`) |
@@ -638,8 +646,8 @@ See [Delivery Adapters](./delivery-adapters.md#2-kubernetes-genenvs-kubernetes) 
 | Error / Symptom | Why it happens | Fix |
 | --- | --- | --- |
 | `genenvs exec` / `kubernetes` / `docs` (`md` or `env-example`) fails or exports no variables | These commands only read `.env` export targets (`file: ".env"`), skipping `.yaml`/`.toml`/`.js`/`.ts` targets | Add a `file: ".env"` export target in `makeConfig(...)`, or use `genenvs generate` (or `docs --format json-schema`) |
-| Path safety error (`..`, absolute path, symlink, or overwriting `.env.ts`) | Destination resolves outside the target root or targets a source/symlink path | Keep `dirs` and `file` relative inside the project root (or use `--rebase <dir>`) |
-| `--flat can only be used with --rebase` | `--flat` requires an explicit `--rebase <dir>` target root | Pass `--rebase ./out --flat` |
+| Path safety error (`..`, absolute path, symlink, or overwriting `.env.ts`) | Destination resolves outside the target root or targets a source/symlink path | Keep `dirs` and `file` relative inside the project root (or use `--out-dir <dir>` / `--rebase <dir>`) |
+| `--flat can only be used with --out-dir or --rebase` | `--flat` requires an explicit `--out-dir <dir>` or `--rebase <dir>` target root | Pass `--rebase ./out --flat` or `--out-dir ./out --flat` |
 | `diff --disk` refuses secret-bearing non-`.env` file | Disk drift checking only redacts secrets in `.env` files | Filter non-secret projects with `--project <name>`, or run in-memory `genenvs diff <left> <right>` |
 | TOML rejects `null` / `undefined` | Standard TOML does not support null values | Use YAML/JSON or omit optional keys with ArkType defaults |
 | Conflicting `.env` key or `exec` variable name | Two nested paths or selected projects map to the same ENV name | Add `prefix` / `stripPrefix` on the export target, or filter with `--project` |

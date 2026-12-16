@@ -30,8 +30,8 @@ export async function runInit(
   const isAutoEnvs = displayDir === "envs";
   const cwdFlag = isAutoEnvs ? "" : ` --cwd ${quotedDisplayDir}`;
   const rootRebaseCmd = isAutoEnvs
-    ? "bunx genenvs generate local --rebase . --flat"
-    : `bunx genenvs generate local --cwd ${quotedDisplayDir} --rebase . --flat`;
+    ? "bunx genenvs generate local --out-dir ."
+    : `bunx genenvs generate local --cwd ${quotedDisplayDir} --out-dir .`;
 
   await assertNoSymlinkedAncestors(
     callerCwd,
@@ -263,7 +263,7 @@ Visit the [main README](https://github.com/pleclech/genenvs#readme) or run \`bun
     );
     console.log(`   bunx genenvs generate local --dry-run`);
     console.log(
-      `   bunx genenvs generate local --rebase . --flat   # write .env to repo root`,
+      `   bunx genenvs generate local --out-dir .   # write .env to repo root`,
     );
     console.log(`   bunx genenvs exec local -- printenv DATABASE_PORT`);
     console.log(
@@ -278,7 +278,7 @@ Visit the [main README](https://github.com/pleclech/genenvs#readme) or run \`bun
       `   bunx genenvs generate local --cwd ${quotedDisplayDir} --dry-run`,
     );
     console.log(
-      `   bunx genenvs generate local --cwd ${quotedDisplayDir} --rebase . --flat   # write .env to repo root`,
+      `   bunx genenvs generate local --cwd ${quotedDisplayDir} --out-dir .   # write .env to repo root`,
     );
     console.log(
       `   bunx genenvs exec local --cwd ${quotedDisplayDir} -- printenv DATABASE_PORT`,
