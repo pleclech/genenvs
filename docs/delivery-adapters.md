@@ -2,7 +2,7 @@
 
 ← [README](../README.md) · [CLI Reference](./cli-reference.md) · [Managing Secrets](./secrets.md) · **Delivery Adapters** · [Programmatic API](./api.md)
 
-`@atoc/genenvs` separates schema definition (`*.env.ts`) from how configuration reaches your runtime targets. Choose the adapter that fits your deployment pipeline, preferring diskless delivery (`exec` or `kubernetes`) whenever possible.
+`@atoc/genenvs` separates schema definition (`*.env.ts`) from how configuration reaches your runtime targets. Choose the adapter that fits your deployment pipeline, preferring in-memory or stdout delivery (`exec` or `kubernetes`) so secrets are not written to disk.
 
 ## Choose Your Delivery Adapter
 
@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | [App / Binary / Container](#1-processes-containers-and-ci-scripts-genenvs-exec) | `genenvs exec` | No (in-memory env) | Node, Bun, Go, Rust, Python, systemd, CI |
 | [Kubernetes / GitOps](#2-kubernetes-genenvs-kubernetes) | `genenvs kubernetes` | Stdout YAML | `ConfigMap`, `Secret`, `ExternalSecret` (`--only gitops`) |
-| [Ansible / Custom Pipeline](#3-ansible--custom-tooling-genenvs-manifest--renderenv) | `genenvs manifest` / `renderEnv` | No (JSON stdout / `/dev/shm`) | Playbooks, custom deploy scripts |
+| [Ansible / Custom Pipeline](#3-ansible--custom-tooling-genenvs-manifest--renderenv) | `genenvs manifest` / `renderEnv` | No (JSON stdout or RAM-backed temp file) | Playbooks, custom deploy scripts |
 | [Config-file-only Apps](#4-static-files-genenvs-generate) | `genenvs generate` | Yes | `.env`, `.yaml`, `.toml`, `.js`/`.ts` files on disk |
 
 ## 1. Processes, Containers, and CI Scripts (`genenvs exec`)
@@ -26,7 +26,7 @@ sops -d envs/secrets.prod.enc.yaml \
   | genenvs exec prod --project api --secrets-yaml - --allow-plaintext-secrets -- ./my-go-server
 ```
 
-- Only injects variables from `.env` targets in `<env>.env.ts` (for apps reading YAML/TOML config files instead of env vars, use `generate` or `kubernetes`).
+- Only injects variables from `.env` targets in `<env>.env.ts` (for apps reading YAML/TOML config files instead of environment variables, use `generate` or `kubernetes`).
 - Fails with exit code `1` if two selected projects define conflicting values for the same variable name.
 - Requires `--allow-plaintext-secrets` whenever any selected `.env` artifact includes `secret: true` or `secretEnv()` fields.
 
@@ -88,10 +88,10 @@ Store `/run/myapp/secrets.prod.yaml` in RAM-backed `tmpfs` with `0600` permissio
 
 | Pattern | Cluster / Tooling | Emits Secrets to Git? |
 | --- | --- | --- |
-| [Pattern A: External Secrets Operator](#pattern-a-gitops-with-external-secrets-operator--vault--csi-recommended) | GitOps + ESO / Vault / CSI | No (`--only gitops` references external store) |
+| [Pattern A: External Secrets Operator](#pattern-a-gitops-with-external-secrets-operator--vault--csi-recommended) | GitOps + External Secrets Operator / Vault / Secret Store CSI | No (`--only gitops` references external store) |
 | [Pattern B: Sealed Secrets (`kubeseal`)](#pattern-b-gitops-with-sealed-secrets-kubeseal) | GitOps + Bitnami Sealed Secrets | No (pipes `--only secret` into `kubeseal`) |
 | [Pattern C: Kustomize](#pattern-c-kustomize-configmapgenerator) | Kustomize `configMapGenerator` | No (exports non-secret project to `.env`) |
-| [Pattern D: Imperative `kubectl apply`](#pattern-d-imperative-ci-kubectl-apply--f--) | Direct CI deploy without GitOps | No (pipes `--only all` to `kubectl`) |
+| [Pattern D: Direct CI Deploy (`kubectl apply`)](#pattern-d-direct-ci-deploy-kubectl-apply--f--) | Direct CI deploy without GitOps | No (pipes `--only all` to `kubectl`) |
 
 ### Pattern A: GitOps with External Secrets Operator / Vault / CSI (Recommended)
 
@@ -167,7 +167,7 @@ configMapGenerator:
       - envs/api-public/.env
 ```
 
-### Pattern D: Imperative CI (`kubectl apply -f -`)
+### Pattern D: Direct CI Deploy (`kubectl apply -f -`)
 
 For simple clusters without GitOps operators, decrypt secrets in memory inside a protected deploy job and stream both manifests directly to `kubectl` (never write plaintext `Secret` YAML to disk):
 
@@ -221,7 +221,7 @@ spec:
 
 ## 3. Ansible & Custom Tooling (`genenvs manifest` / `renderEnv`)
 
-Pick **Option A** when scripts consume the standard `{ path, content }` artifact array directly from stdout, or **Option B** when Ansible playbooks want direct key lookup (`genenvs.prod['api/.env']`) and fixed timestamps (`generatedAt: new Date(0)`) for idempotent `--check --diff` runs (see [Programmatic API](./api.md) for `renderEnv` details).
+Pick **Option A** when scripts consume the standard `{ path, content }` artifact array directly from stdout, or **Option B** when Ansible playbooks want direct key lookup (`genenvs.prod['api/.env']`) and fixed timestamps (`generatedAt: new Date(0)`) so `ansible-playbook --check --diff` does not report timestamp changes on every run (see [Programmatic API](./api.md) for `renderEnv` details).
 
 ### Option A: Pipe JSON via `genenvs manifest`
 
@@ -249,7 +249,7 @@ sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs manifest prod --allow-pla
 
 ### Option B: RAM-backed Ansible extra-vars (`renderEnv`)
 
-For Ansible playbooks, write a small TypeScript exporter using `renderEnv` (with `secrets: "include"` and `generatedAt: new Date(0)` for idempotent `--check --diff` runs) and load its JSON output via a `0600` temp file in RAM (`/dev/shm`) that is removed on exit:
+For Ansible playbooks, write a small TypeScript exporter using `renderEnv` (with `secrets: "include"` and `generatedAt: new Date(0)` so `ansible-playbook --check --diff` does not report timestamp changes on every run) and load its JSON output via a `0600` temp file in RAM (`/dev/shm`) that is removed on exit:
 
 ```ts
 // envs/export-ansible.ts
@@ -282,7 +282,7 @@ JSON written into `${tmp_vars}` (and referenced in Ansible tasks via `{{ genenvs
 {"genenvs":{"prod":{"api/.env":"ENV=\"prod\"\nDB_HOST=\"10.0.1.10\"\nDB_PASS=\"<decrypted-in-memory-from-DB_PASS>\"\n"}}}
 ```
 
-Invoke it from a wrapper script using `/dev/shm` (`0600`) and a `trap` so decrypted variables never touch persistent disk (fails closed if `/dev/shm` is unavailable; on macOS, mount a RAM disk or run Ansible via `genenvs exec` instead):
+Invoke it from a wrapper script using `/dev/shm` (`0600`) and a `trap` so decrypted variables never touch persistent disk (exits with an error if `/dev/shm` is unavailable; on macOS, mount a RAM disk or run Ansible via `genenvs exec` instead):
 
 ```bash
 #!/usr/bin/env bash
@@ -314,7 +314,7 @@ bunx genenvs generate prod --project web
 # Write under ./dist preserving configured dirs (--out-dir resolves relative to current directory)
 bunx genenvs generate prod --out-dir ./dist
 
-# Or write all flattened files including secrets into ./dist (--rebase + --flat)
+# Or write all files directly into ./dist without subdirectories (--rebase + --flat)
 sops exec-env envs/secrets.prod.enc.yaml \
   'bunx genenvs generate prod --rebase ./dist --flat --allow-plaintext-secrets'
 ```

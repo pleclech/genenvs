@@ -2987,7 +2987,7 @@ export const config = makeConfig(
       "utf8",
     );
     expect(prodContent).toContain("getEnvVar(");
-    expect(prodContent).toContain("lazy schema .default() thunks");
+    expect(prodContent).toContain("lazy schema .default() functions");
     expect(prodContent).not.toContain("envVar(");
 
     const customInit = await runCli(["init", "env-examples"], initRoot);

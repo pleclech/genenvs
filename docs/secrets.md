@@ -6,7 +6,7 @@
 
 ## Choose Your Secrets Workflow
 
-New to how secrets work in `genenvs`? Start with [1. 30-Second Overview](#1-how-secrets-work-in-genenvs-30-second-overview).
+New to how secrets work in `genenvs`? Start with [1. How Secrets Work](#1-how-secrets-work-in-genenvs).
 
 | Scenario | Approach | Section |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ New to how secrets work in `genenvs`? Start with [1. 30-Second Overview](#1-how-
 
 ---
 
-## 1. How Secrets Work in `genenvs` (30-Second Overview)
+## 1. How Secrets Work in `genenvs`
 
 1. Mark any secret field in your schema with `secretEnv("VAR_NAME", "Optional description")` (or `.configure({ secret: true })` for custom schemas).
 2. `genenvs` automatically hides marked fields as `[REDACTED]` in `check`, `diff`, `explain`, `docs`, `manifest`, and `--dry-run`, so everyday validation never needs decryption keys.
@@ -72,7 +72,7 @@ Changed working directory to: /path/to/project/envs
 Checked 1 environment
 ```
 
-If a required secret is missing or empty when `--allow-plaintext-secrets` is passed, `genenvs` fails closed instead of silently writing an empty string:
+If a required secret is missing or empty when `--allow-plaintext-secrets` is passed, `genenvs` exits with an error instead of silently writing an empty string:
 
 ```text
 Error: prod: required secret environment variable <DB_PASS> for field <db.pass> is not set
@@ -114,7 +114,7 @@ DB_PASS="local-dev-pass" API_KEY="tok_local_123" \
 Pass a flat `KEY: value` map matching your `secretEnv("VAR_NAME")` names (e.g., `DB_PASS`, not schema dot-paths like `db.pass`) without polluting your outer shell environment. The three loader flags are mutually exclusive; pass at most one per invocation (prefer `--secrets-yaml` or `--secrets-json` if secret values contain both `"` and `$`, since generated `.env` files escape `$` for Bun's `.env` loader):
 
 > [!NOTE]
-> Unlike `<env>` (which always maps by convention to `<cwd>/<env>.env.ts`), secret files are **never auto-discovered**. All three `--secrets-*` flags are optional (omit them to use `process.env`), and when you pass one you must specify `<path|->` explicitly — `.secrets.local.yaml` and `.secrets.prod.env` below are just example filenames so `genenvs` never silently loads a stray file on disk.
+> Unlike `<env>` (which always maps by convention to `<cwd>/<env>.env.ts`), secret files are **never auto-discovered**. All three `--secrets-*` flags are optional (omit them to use `process.env`), and when you pass one you must specify `<path|->` explicitly; `.secrets.local.yaml` and `.secrets.prod.env` below are just example filenames so `genenvs` never silently loads a stray file on disk.
 
 ```yaml
 # .secrets.local.yaml (gitignored)
@@ -123,7 +123,7 @@ API_KEY: tok_local_123
 ```
 
 ```bash
-# From a local gitignored YAML, JSON, or .env file (run from repo root)
+# From a local gitignored YAML, JSON, or .env file (run from project root)
 bunx genenvs exec local --secrets-yaml .secrets.local.yaml --allow-plaintext-secrets -- bun run start
 bunx genenvs generate prod --secrets-json /run/secrets/prod.json --allow-plaintext-secrets
 bunx genenvs secrets prod --secrets-env .secrets.prod.env --verify
@@ -137,7 +137,7 @@ All three flags accept `-` to read from stdin in memory (see [Section 4](#4-pass
 
 ## 3. Git-Tracked Encrypted Secrets (`sops` + `age`)
 
-To version-control encrypted secrets alongside your `*.env.ts` files in Git, pair `genenvs` with [`sops`](https://github.com/getsops/sops) + [`age`](https://github.com/FiloSottile/age). Requires `sops` and `age` installed locally.
+To version-control encrypted secrets alongside your `*.env.ts` files in Git, pair `genenvs` with [`sops`](https://github.com/getsops/sops) + [`age`](https://github.com/FiloSottile/age). This workflow requires `sops` and `age` to be installed locally.
 
 ### 3.1 Generate an Age Key
 
@@ -175,7 +175,7 @@ creation_rules:
 ```
 
 > [!TIP]
-> Run `sops` inside a subshell in the directory containing `.sops.yaml` (e.g. `(cd envs && sops ...)`) so `sops` resolves your team's recipient list while keeping your shell at the repo root.
+> Run `sops` inside a subshell in the directory containing `.sops.yaml` (e.g. `(cd envs && sops ...)`) so `sops` resolves your team's recipient list while keeping your shell at the project root.
 
 ### 3.3 Create or Migrate Encrypted Secret Files
 
@@ -216,7 +216,7 @@ sops -d envs/secrets.prod.enc.yaml | bunx genenvs secrets prod --secrets-yaml - 
 
 Use `sops exec-env` (or `sops -d ... | genenvs ... --secrets-yaml -`) so decrypted secrets exist only in memory (see [Delivery Adapters](./delivery-adapters.md) for Kubernetes and Ansible details):
 
-**Verify and run in memory** *(recommended: no `.env` file is written to disk; run from the repository root so `bun run start` finds `package.json`)*:
+**Verify and run in memory** *(recommended: no `.env` file is written to disk; run from the project root so `bun run start` finds `package.json`)*:
 
 ```bash
 # 1. Verify decryption and check that every required secret exists (prints only ✓/✗, never values)
@@ -271,7 +271,7 @@ To **revoke** a key, remove its `age1...` public key from `.sops.yaml`, run `sop
 
 ## 4. Password Managers & Cloud Secret Stores
 
-Because `--secrets-json -`, `--secrets-yaml -`, and `--secrets-env -` read decrypted `KEY/value` payloads over stdin in memory, `genenvs` composes directly with any external secret manager without extra plugins or SDKs.
+Because `--secrets-json -`, `--secrets-yaml -`, and `--secrets-env -` read decrypted key/value payloads over stdin in memory, `genenvs` works directly with any external secret manager without extra plugins or SDKs.
 
 ### Cloud Secret Stores (HashiCorp Vault & AWS Secrets Manager)
 

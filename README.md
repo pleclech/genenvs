@@ -13,9 +13,14 @@ Type-safe environment configuration generator for any stack (powered by [Bun](ht
 ## Why genenvs?
 
 - **Prevent `.env` drift & typos**: Validate ports, booleans, enums, and nested config with TypeScript and ArkType. Migrate existing `.env` files (`import`), catch CI drift (`diff --disk`), and generate `.env.example` or JSON Schema docs (`docs`).
-- **Built for monorepos & multi-service repos**: Share one typed schema across multiple apps, packages, or services using `--project` and `stripPrefix`, even when apps use overlapping keys.
+- **Starts simple, scales to monorepos**: Start with a single app (`local` + `prod` `.env`) and grow to multiple services or packages with `--out-dir`, `--project`, and `stripPrefix` (even when apps use overlapping keys) without rewriting your setup.
 - **Any stack, format, or delivery mode**: Emit `.env`, `.yaml`, `.toml`, `.js`/`.ts`, Kubernetes (`ConfigMap`/`Secret`/`ExternalSecret`), or JSON manifests, or inject `.env` variables directly into any process in memory (`exec` for Node, Bun, Go, Rust, Python, Docker, or systemd) without writing files to disk.
-- **Fail-closed secrets without lock-in**: Refuses plaintext output unless you opt in. Validate and diff safely with `[REDACTED]` placeholders, then pair with [`sops`](https://github.com/getsops/sops) + [`age`](https://github.com/FiloSottile/age), CI secrets, Vault, or KeePassXC at deploy time.
+- **Secrets redacted by default**: Refuses to emit plaintext secrets unless you pass `--allow-plaintext-secrets`. Validate and diff safely with `[REDACTED]` placeholders, then pair with [`sops`](https://github.com/getsops/sops) + [`age`](https://github.com/FiloSottile/age), CI secrets, Vault, or KeePassXC at deploy time.
+
+**Is `genenvs` a good fit?**
+- **Simple project (2+ environments, CI, or teammates):** `bunx genenvs init && bunx genenvs check && bunx genenvs generate local --out-dir .` catches type errors early, keeps `.env.example` in sync, and prevents committing secrets ([Quick Start](#quick-start)).
+- **Monorepo / multi-service:** `bunx genenvs generate prod --out-dir .` keeps one shared schema and emits per-service targets like `api/.env` and `worker/config.yaml` ([Multi-App Exports](#multi-app-exports--formats)).
+- **When to skip it:** For a solo single-environment script with 3–5 static variables, a plain `.env` is simpler.
 
 ![Side-by-side overview: TypeScript schema definition (base.env.ts and prod.env.ts) alongside bunx genenvs check, redacted diff base prod, and dry-run YAML output](https://raw.githubusercontent.com/pleclech/genenvs/main/docs/demo.svg)
 
@@ -156,7 +161,7 @@ bunx genenvs generate local --dry-run
 
 *(Prefer a custom folder? Run `bunx genenvs init my-envs` and pass `--cwd my-envs` to commands.)*
 
-Creates `envs/` (`base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`) exporting `.env`, validates all 3 modules, and prints a dry-run `.env` preview:
+These commands create `envs/` (`base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`) exporting `.env`, validate all 3 modules, and print a dry-run `.env` preview:
 
 ```text
 Changed working directory to: .../envs
@@ -200,13 +205,13 @@ See [Secrets](#secrets) when you are ready to add your first secret.
 
 ### Key Conventions
 
-- **Auto-discovery (`./envs`):** When `--cwd` is omitted and `.` has no `*.env.ts` files, `genenvs` automatically loads `./envs/*.env.ts`. Examples in the docs assume `./envs`; pass `--cwd <dir>` only for custom locations.
+- **Auto-discovery (`./envs`):** When `--cwd` (the directory containing your `*.env.ts` files) is omitted and `.` has no `*.env.ts` files, `genenvs` automatically loads `./envs/*.env.ts`. Examples in the docs assume `./envs`; pass `--cwd <dir>` only for custom locations.
 - **File naming:** Name environments `<env>.env.ts` (each must `export const config`). Reserve `base.env.ts` for shared schemas/defaults (it must also `export const config` so `check` can validate it, and is skipped by `list` and `diff --all --disk`).
 - **Nested defaults (`{}`):** Pass `{}` for nested objects whose fields all have defaults (e.g., `database: {}`) so ArkType populates them instead of reporting a missing key.
 - **Output selection & targets (`keys`):** `keys` takes leading-dot schema paths (e.g., `keys: [".database"]`); only listed paths are emitted. `exec` and `kubernetes` read `file: ".env"` targets, while `generate` writes `.env`, `.yaml`/`.yml`, `.toml`, and `.js`/`.ts`.
 - **Output paths (`--out-dir`, `--rebase`, `--flat`):** `dirs` in `makeConfig(...)` resolves relative to `--cwd` without `..` traversal. `--out-dir <path>` and `--rebase <path>` always resolve relative to your current directory (whether `./envs` is auto-discovered or `--cwd` is passed):
   - `--out-dir <path>`: preserves `dirs` directly under `<path>/<dirs>/<file>` with no `.envs/` wrapper (e.g. `genenvs generate prod --out-dir .` writes `apps/api/.env` and `apps/web/.env` from `./envs/prod.env.ts`).
-  - `--rebase <path>`: isolates the tree under `<path>/.envs/<dirs>/<file>`.
+  - `--rebase <path>`: writes files under `<path>/.envs/<dirs>/<file>`.
   - `--flat` *(with `--out-dir` or `--rebase`)*: strips subdirectories and writes `<path>/<file>` (e.g. `--rebase ./dist --flat` writes `./dist/.env`).
 
 #### Env Helper Cheat Sheet
@@ -215,7 +220,7 @@ See [Secrets](#secrets) when you are ready to add your first secret.
 | --- | --- | --- | --- |
 | `envVar("VAR", fallback)` | Schema `.default(...)` in `base.env.ts` | Lazy (when `makeEnv()` runs) | No (public config) |
 | `getEnvVar("VAR", fallback)` | Direct values in `<env>.env.ts` overrides | Immediate (at module import) | No (public config) |
-| `secretEnv("VAR", desc?)` | Required secret string field in schema | Lazy (when `makeEnv()` runs) | Yes (`[REDACTED]`, needs opt-in) |
+| `secretEnv("VAR", desc?)` | Required secret string field in schema | Lazy (when `makeEnv()` runs) | Yes (`[REDACTED]`; requires `--allow-plaintext-secrets`) |
 | `secretEnvVar("VAR")` | Custom schema `.default(...)` with `.configure({ secret: true, sourceEnv: "VAR" })` | Lazy (when `makeEnv()` runs) | Yes (when paired with `secret: true`) |
 
 ### Option B: Import existing `.env` files (`import`)
@@ -235,7 +240,7 @@ Validate the generated modules right away with `bunx genenvs check`.
 <details>
 <summary><strong>Option C: Write a schema from scratch</strong></summary>
 
-1. Define your base schema and export target in `base.env.ts`. `envVar(name, fallback)` returns a default thunk evaluated when `makeEnv(...)` validates the schema, reading `process.env[name]` (coerced to string, number, or boolean) with a fallback instead of reading it at import time. `makeConfig` binds the output `file`, target `dirs`, and schema `keys`; fields outside `keys` (such as `env`) are still validated without being emitted:
+1. Define your base schema and export target in `base.env.ts`. `envVar(name, fallback)` returns a lazy default function evaluated when `makeEnv(...)` validates the schema, reading `process.env[name]` (coerced to string, number, or boolean) with a fallback instead of reading it at import time. `makeConfig` binds the output `file`, target `dirs`, and schema `keys`; fields outside `keys` (such as `env`) are still validated without being emitted:
 
 ```ts
 import { envVar, makeConfig, makeEnv, type } from "@atoc/genenvs";
@@ -320,7 +325,7 @@ Store your modules in `envs/` (auto-discovered from your repo root without `--cw
 ## Secrets
 
 > [!IMPORTANT]
-> `genenvs` does **not** encrypt or store secrets. Marking a field as secret only tells `genenvs` to hide it as `[REDACTED]` in `--dry-run`, `check`, `diff`, and `manifest`, and to refuse plaintext output unless you pass `--allow-plaintext-secrets`. Keep real secrets in your environment/CI secret store, `sops` + `age`, or a password manager.
+> `genenvs` does **not** encrypt or store secrets. Marking a field as secret only tells `genenvs` to hide it as `[REDACTED]` in `check`, `diff`, `explain`, `docs`, `manifest`, and `--dry-run`, and to refuse plaintext output unless you pass `--allow-plaintext-secrets`. Keep real secrets in your environment/CI secret store, `sops` + `age`, or a password manager.
 
 Use `secretEnv("VAR_NAME", "Optional description")` for a required secret string backed by `process.env[name]`, or `secretEnvVar("VAR_NAME")` inside `.default(...)` when composing custom schemas (shown below as a minimal standalone file; larger projects share `EnvSchema` from `base.env.ts` as in Option C):
 
@@ -407,10 +412,10 @@ Error: prod: required secret environment variable <DB_PASS> for field <db.pass> 
 
 | Tool | Primary job | How `genenvs` differs |
 | --- | --- | --- |
-| **ArkEnv / T3 Env** | Runtime `process.env` validation inside JS/TS apps | `genenvs` runs at build/deploy time to **generate, diff, and check** config files (`.env`, YAML, TOML, JS/TS, K8s) for **any** language or stack. They pair well together. |
+| **ArkEnv / T3 Env** | Runtime `process.env` validation inside JS/TS apps | `genenvs` runs at build/deploy time to **generate, diff, and check** config files (`.env`, YAML, TOML, JS/TS, Kubernetes manifests) for **any** language or stack. They pair well together. |
 | **dotenvx** | Encrypting `.env` files and injecting them at runtime | `genenvs` adds typed ArkType schemas, environment inheritance, and multi-format output, while delegating encryption to standard tools (`sops`/`age`, CI, Vault). |
-| **CUE / Dhall / Jsonnet** | Dedicated configuration languages with schema validation | `genenvs` uses plain **TypeScript + ArkType**: no new DSL to learn, full IDE autocomplete, and built-in `[REDACTED]` secret redaction. |
-| **Helm / Kustomize** | Kubernetes-specific templating and overlays | `genenvs` covers both Kubernetes (`ConfigMap` / `Secret` / `ExternalSecret` manifests) **and** non-K8s targets (`.env`, YAML, TOML, process injection via `exec`) from one schema. |
+| **CUE / Dhall / Jsonnet** | Dedicated configuration languages with schema validation | `genenvs` uses plain **TypeScript + ArkType**: no new configuration language to learn, full IDE autocomplete, and built-in `[REDACTED]` secret redaction. |
+| **Helm / Kustomize** | Kubernetes-specific templating and overlays | `genenvs` covers both Kubernetes (`ConfigMap` / `Secret` / `ExternalSecret` manifests) **and** non-Kubernetes targets (`.env`, YAML, TOML, process injection via `exec`) from one schema. |
 
 ## Multi-App Exports & Formats
 
@@ -508,8 +513,8 @@ See the full SDK reference and `ExportConfig` table in [Programmatic API](https:
 ## Production Readiness Checklist
 
 1. **Validate schemas without secrets:** `bunx genenvs check`
-2. **Verify required secrets exist in CI/deploy env:** `bunx genenvs secrets prod --verify`
-3. **Catch drift in committed outputs (if using `generate`):** `bunx genenvs diff local --disk --out-dir .` *(or `diff --all --disk` when each env writes to its own path)*
+2. **Verify required secrets exist in CI or your deployment environment:** `bunx genenvs secrets prod --verify`
+3. **Catch drift in committed outputs (if using `generate`):** `bunx genenvs diff local --disk --out-dir .` *(or `diff --all --disk` when each environment writes to its own path)*
 4. **Deliver secrets in memory & keep generated files gitignored:** `bunx genenvs exec prod --project api --allow-plaintext-secrets -- ...`
 
 ## Development

@@ -12,16 +12,16 @@ Jump to: [Schemas](#schemas--environment-variables) · [Build & Render](#build-r
 
 | Helper | Where to use | Evaluated | Secret / Redacted? |
 | --- | --- | --- | --- |
-| `envVar("VAR", fallback)` | Schema `.default(...)` in `base.env.ts` | Lazy (`makeEnv()` time) | No (public config) |
-| `getEnvVar("VAR", fallback)` | Direct values in `<env>.env.ts` overrides | Immediate (import time) | No (public config) |
-| `secretEnv("VAR", desc?)` | Required secret string field in schema | Lazy (`makeEnv()` time) | Yes (`[REDACTED]`, needs opt-in) |
-| `secretEnvVar("VAR")` | Custom schema `.default(...)` with `.configure({ secret: true, sourceEnv: "VAR" })` | Lazy (`makeEnv()` time) | Yes (when paired with `secret: true`) |
+| `envVar("VAR", fallback)` | Schema `.default(...)` in `base.env.ts` | Lazy (when `makeEnv()` runs) | No (public config) |
+| `getEnvVar("VAR", fallback)` | Direct values in `<env>.env.ts` overrides | Immediate (at module import) | No (public config) |
+| `secretEnv("VAR", desc?)` | Required secret string field in schema | Lazy (when `makeEnv()` runs) | Yes (`[REDACTED]`; requires `secrets: "include"` or `allowPlaintextSecrets: true`) |
+| `secretEnvVar("VAR")` | Custom schema `.default(...)` with `.configure({ secret: true, sourceEnv: "VAR" })` | Lazy (when `makeEnv()` runs) | Yes (when paired with `secret: true`) |
 
 - `type`, `scope`, `ArkErrors`: Re-exported from `arktype`.
-- `envVar(name, defaultValue)`: Returns a default thunk evaluated when `makeEnv(...)` validates the schema (rather than at schema-definition time), reading `process.env[name]` coerced to `typeof defaultValue` (`string | number | boolean`). Throws on malformed numeric or boolean values when set.
+- `envVar(name, defaultValue)`: Returns a lazy default function evaluated when `makeEnv(...)` validates the schema (rather than at schema-definition time), reading `process.env[name]` coerced to `typeof defaultValue` (`string | number | boolean`). Throws on malformed numeric or boolean values when set.
 - `getEnvVar(name, defaultValue)`: Reads and coerces `process.env[name]` immediately. Throws on malformed numeric or boolean values when set.
 - `secretEnv(name, description?)`: Shorthand for `type("string").configure({ secret: true, sourceEnv: name, description }).default(secretEnvVar(name))`.
-- `secretEnvVar(name)`: Returns a default thunk evaluated when `makeEnv(...)` runs, reading a required secret env var (redacted when unset; throws on `secrets: "include"` if missing or empty).
+- `secretEnvVar(name)`: Returns a lazy default function evaluated when `makeEnv(...)` runs, reading a required secret environment variable (redacted when unset; throws on `secrets: "include"` if missing or empty).
 
 > [!NOTE]
 > **ArkType 3 rule:** Always call `.describe(...)` and `.configure(...)` **before** `.default(...)` when writing custom schema fields. ArkType 3 throws if `.configure(...)` is called after `.default(...)`.
@@ -41,7 +41,7 @@ generateEnv(config, options: GenerateEnvOptions): Promise<void>
 generateEnvByName(options: GenerateEnvByNameOptions): Promise<void>
 ```
 
-- `makeEnv(schema, values)` / `makeEnv(schema, base, ...overrides)`: Validates an environment against an ArkType schema (optionally deep-merging partial overrides onto `base`) and attaches `ExportEnvSchema` (`Record<string, unknown> & { $schema }`), which powers `makeConfig` and `genenvs docs --format json-schema`. Pass `{}` for nested objects whose fields all have defaults so ArkType fills them in.
+- `makeEnv(schema, values)` / `makeEnv(schema, base, ...overrides)`: Validates an environment against an ArkType schema (optionally deep-merging partial overrides onto `base`) and attaches `ExportEnvSchema` (`Record<string, unknown> & { $schema }`), which is used by `makeConfig` and `genenvs docs --format json-schema`. Pass `{}` for nested objects whose fields all have defaults so ArkType fills them in.
 - `makeConfig(env, ...exports)`: Binds export targets (deduplicating `file` and `files`) and returns `{ env, paths, withEnv }`; `withEnv` returns a new config without mutating the base.
 - `renderEnv(config, options)`: Renders all configured files in memory without touching disk and returns `readonly RenderedEnvFile[]` (`{ path, content, project, format, hasSecrets?, variables? }`). Each entry in `variables` is a `RenderedEnvVariable` (`{ name, value, secret, sourceEnv?, description? }`).
 - `generateEnv(config, options)`: Writes generated files for a `config` object with path validation, temp-file staging, and rollback on failure.
@@ -69,7 +69,7 @@ generateEnvByName(options: GenerateEnvByNameOptions): Promise<void>
 | `dryRun?` | `boolean` | No | Preview redacted output on stdout without writing files |
 | `allowPlaintextSecrets?` | `boolean` | No | Permit writing `secret: true` fields (enforces `0600` file mode on secret files) |
 | `projects?` | `readonly string[]` | No | Filter output to matching project names |
-| `flat?` | `boolean` | No | Place every artifact directly under `outputRoot` |
+| `flat?` | `boolean` | No | Place every artifact directly in `outputRoot` |
 | `noEnvComments?` | `boolean` | No | Omit generated headers across formats and `.env` field comments |
 | `fileIndent?` | `string` | No | Custom indentation used by JS/TS serializers |
 | `sourceModulePath?` | `string` | No | Source `.env.ts` path protected against accidental overwrite |
