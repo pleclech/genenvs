@@ -10,7 +10,7 @@ import {
   renderEnv,
   type,
 } from "./index";
-import { secretEnv, setSecretOverrides } from "./secrets";
+import { secretEnv, secretEnvVar, setSecretOverrides } from "./secrets";
 import type { SchemaNode } from "./types";
 
 const TEST_ENV_VAR = "GENENVS_TEST_VALUE";
@@ -363,5 +363,67 @@ describe("global secretOverrides store", () => {
     }
 
     expect((globalThis as Record<symbol, unknown>)[sym]).toBeUndefined();
+  });
+
+  test("makeEnv preserves ArkType morphs on provided fields when a refined secretEnvVar is unset", () => {
+    const Schema = type({
+      port: type("string.digits").pipe((s) => Number(s)),
+      nested: {
+        timeoutMs: type("string.digits").pipe((s) => Number(s)),
+        token: type("string.alphanumeric")
+          .configure({ secret: true, sourceEnv: "MORPH_NESTED_TOKEN" })
+          .default(secretEnvVar("MORPH_NESTED_TOKEN")),
+      },
+      url: type("string.url")
+        .configure({ secret: true, sourceEnv: "MORPH_DB_URL" })
+        .default(secretEnvVar("MORPH_DB_URL")),
+    });
+
+    const envUnset = makeEnv(Schema, {
+      port: "5432" as never,
+      nested: { timeoutMs: "1500" as never } as never,
+    });
+    expect(typeof envUnset.port).toBe("number");
+    expect(envUnset.port).toBe(5432);
+    expect(typeof envUnset.nested.timeoutMs).toBe("number");
+    expect(envUnset.nested.timeoutMs).toBe(1500);
+
+    const renderedUnset = renderEnv(
+      makeConfig(envUnset, {
+        file: "config.yaml",
+        dirs: ["."],
+        keys: [".port", ".nested", ".url"],
+      }),
+      { generatedAt: new Date(0), outputRoot: ".", secrets: "redact" },
+    )[0].content;
+    expect(renderedUnset).toContain("port: 5432");
+    expect(renderedUnset).toContain("timeoutMs: 1500");
+    expect(renderedUnset).toContain('token: "[REDACTED]"');
+    expect(renderedUnset).toContain('url: "[REDACTED]"');
+
+    const MorphContainerSchema = type({
+      host: type("string").default("localhost"),
+      port: "string.numeric.parse",
+      secretUrl: type("string.url")
+        .configure({ secret: true, sourceEnv: "MORPH_CONTAINER_URL" })
+        .default(secretEnvVar("MORPH_CONTAINER_URL")),
+    }).pipe((v) => ({ ...v, computed: `${v.host}:${v.port}` }));
+
+    const containerEnv = makeEnv(MorphContainerSchema, {
+      port: "8080" as never,
+    } as never);
+    expect(containerEnv.host).toBe("localhost");
+    expect(containerEnv.port).toBe(8080);
+    expect(containerEnv.computed).toBe("localhost:8080");
+
+    const renderedComputed = renderEnv(
+      makeConfig(containerEnv, {
+        file: "computed.yaml",
+        dirs: ["."],
+        keys: [".computed"],
+      }),
+      { generatedAt: new Date(0), outputRoot: "." },
+    )[0].content;
+    expect(renderedComputed).toContain('computed: "localhost:8080"');
   });
 });

@@ -1,13 +1,9 @@
 #!/usr/bin/env bun
 
 import "./types";
-import { ArkErrors, type } from "arktype";
-import {
-  generateEnvByName,
-  isCompiledBinaryEntryPath,
-  runCli,
-  VERSION,
-} from "./cli";
+import * as arktypeModule from "arktype";
+import { ArkErrors, scope, type } from "arktype";
+import { generateEnvByName, runCli, VERSION } from "./cli";
 import { generateEnv, renderEnv } from "./render";
 import {
   getSchemaDescriptions,
@@ -22,6 +18,7 @@ import { envVar, getEnvVar, secretEnv, secretEnvVar } from "./secrets";
 
 export {
   ArkErrors,
+  scope,
   type,
   VERSION,
   generateEnv,
@@ -58,9 +55,10 @@ export type {
 } from "./types";
 
 if (import.meta.main) {
-  if (isCompiledBinaryEntryPath() && typeof Bun?.plugin === "function") {
+  if (typeof Bun?.plugin === "function") {
     const builtinExports = {
       ArkErrors,
+      scope,
       type,
       VERSION,
       generateEnv,
@@ -95,6 +93,10 @@ if (import.meta.main) {
             exports: builtinExports,
             loader: "object",
           }));
+          virtualBuilder.module("arktype", () => ({
+            exports: arktypeModule,
+            loader: "object",
+          }));
           return;
         }
         build.onResolve({ filter: /^@atoc\/genenvs$/ }, () => ({
@@ -105,6 +107,17 @@ if (import.meta.main) {
           exports: builtinExports,
           loader: "object",
         }));
+        build.onResolve({ filter: /^arktype$/ }, () => ({
+          path: "arktype",
+          namespace: "genenvs-builtin-arktype",
+        }));
+        build.onLoad(
+          { filter: /.*/, namespace: "genenvs-builtin-arktype" },
+          () => ({
+            exports: arktypeModule,
+            loader: "object",
+          }),
+        );
       },
     });
   }

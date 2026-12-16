@@ -82,8 +82,10 @@ export function isMissingSecret(value: unknown): value is string {
   return typeof value === "string" && value.startsWith(MISSING_SECRET_PREFIX);
 }
 
-function getMissingSecretEnvName(marker: string): string {
-  return marker.slice(MISSING_SECRET_PREFIX.length);
+export function getMissingSecretEnvName(marker: unknown): string | undefined {
+  if (!isMissingSecret(marker)) return undefined;
+  const name = marker.slice(MISSING_SECRET_PREFIX.length);
+  return name.length > 0 ? name : undefined;
 }
 
 export function hasMissingSecret(
@@ -108,7 +110,7 @@ export function assertNoMissingSecrets(
   seen: Set<object> = new Set(),
 ): void {
   if (isMissingSecret(value)) {
-    const envName = getMissingSecretEnvName(value);
+    const envName = getMissingSecretEnvName(value) ?? "";
     throw new Error(
       `required secret environment variable <${envName}> for field <${currentPath.join(".")}> is not set`,
     );
@@ -202,6 +204,7 @@ export function redactSecretValue(
   value: unknown,
   currentPath: readonly string[],
   secretPaths: readonly { segments: readonly string[] }[],
+  active: WeakSet<object> = new WeakSet(),
 ): unknown {
   if (
     isMissingSecret(value) ||
@@ -219,20 +222,30 @@ export function redactSecretValue(
   if (value === null || typeof value !== "object" || value instanceof Date) {
     return value;
   }
-
-  if (Array.isArray(value)) {
-    return value.map((item) =>
-      redactSecretValue(item, currentPath, descendantSecrets),
-    );
+  if (active.has(value)) {
+    const loc = currentPath.join(".") || "<root>";
+    throw new Error(`circular reference in secret value at <${loc}>`);
   }
+  active.add(value);
 
-  const redacted = Object.create(null) as Record<string, unknown>;
-  for (const [key, childValue] of Object.entries(value)) {
-    redacted[key] = redactSecretValue(
-      childValue,
-      [...currentPath, key],
-      descendantSecrets,
-    );
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) =>
+        redactSecretValue(item, currentPath, descendantSecrets, active),
+      );
+    }
+
+    const redacted = Object.create(null) as Record<string, unknown>;
+    for (const [key, childValue] of Object.entries(value)) {
+      redacted[key] = redactSecretValue(
+        childValue,
+        [...currentPath, key],
+        descendantSecrets,
+        active,
+      );
+    }
+    return redacted;
+  } finally {
+    active.delete(value);
   }
-  return redacted;
 }

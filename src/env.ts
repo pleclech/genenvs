@@ -16,10 +16,17 @@ export function quoteEnvString(value: string): string {
   if (!value.includes('"') && !value.includes("\\")) {
     return `"${escapedExpansion.replace(/\n/g, "\\n").replace(/\r/g, "\\r")}"`;
   }
-  if (!value.includes("'")) return `'${escapedExpansion}'`;
-  if (!value.includes("`")) return `\`${escapedExpansion}\``;
+  if (!value.includes("'") && !value.endsWith("\\") && !value.includes("\r")) {
+    return `'${escapedExpansion}'`;
+  }
+  if (!value.includes("`") && !value.endsWith("\\") && !value.includes("\r")) {
+    return `\`${escapedExpansion}\``;
+  }
 
   const canRemainUnquoted =
+    !value.startsWith('"') &&
+    !value.startsWith("'") &&
+    !value.startsWith("`") &&
     !value.includes("#") &&
     !value.includes("\n") &&
     !value.includes("\r") &&
@@ -27,7 +34,7 @@ export function quoteEnvString(value: string): string {
   if (canRemainUnquoted) return escapedExpansion;
 
   throw new Error(
-    "Unsupported ENV string: Bun cannot round-trip a value containing every quote delimiter together with comments, line breaks, or surrounding whitespace",
+    "Unsupported ENV string: Bun cannot safely round-trip a value with this combination of quote delimiters, leading quotes, trailing backslashes, comments, line breaks, or surrounding whitespace",
   );
 }
 
@@ -140,6 +147,8 @@ function formatEnvComment(description: string): string {
  * @param options - Serialization options
  * @returns The serialized environment variables string
  */
+const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 export function serializeEnvObject(
   entries: [string, unknown][],
   options: SerializeOptions,
@@ -155,15 +164,18 @@ export function serializeEnvObject(
   const lines: string[] = [];
   const descriptions = options.descriptions;
   const emittedKeys = new Set<string>();
+  const prefix = options.prefix ? `${options.prefix.toUpperCase()}_` : "";
 
   for (const [key, entry] of Object.entries(flattened)) {
-    const prefix = options.prefix ? `${options.prefix}_` : "";
     let comment = "";
     if (!options.noComments) {
       const { description } = descriptions?.[entry.dotPath] ?? {};
       comment = description ? `${formatEnvComment(description)}\n` : "";
     }
     const emittedKey = `${prefix}${key.toUpperCase()}`;
+    if (!ENV_KEY_PATTERN.test(emittedKey)) {
+      throw new Error(`invalid ENV key <${emittedKey}>`);
+    }
     if (emittedKeys.has(emittedKey)) {
       throw new Error(`duplicate ENV key <${emittedKey}>`);
     }

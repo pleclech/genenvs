@@ -328,5 +328,14 @@ describe("JavaScript Serialization", () => {
       writer: controlWriter,
     });
     expect(controlWriter.toString()).toContain("// safe\\u0007bell\\u007fend");
+
+    const rawObj = JSON.parse('{"__proto__":{"polluted":true}}') as Record<
+      string,
+      unknown
+    >;
+    const { serializeJsObject } = await import("./js");
+    const serialized = serializeJsObject("JS", [["nested", rawObj]]);
+    expect(serialized).toContain('["__proto__"]:');
+    expect(serialized).not.toMatch(/(?<!\[")__proto__:/);
   });
 });

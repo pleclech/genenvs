@@ -112,6 +112,13 @@ try {
     "Packed package has the wrong CLI entry",
   );
 
+  await mkdir(path.join(temporaryDir, "node_modules"), { recursive: true });
+  await symlink(
+    path.join(packageDir, "node_modules/arktype"),
+    path.join(temporaryDir, "node_modules/arktype"),
+    "dir",
+  );
+
   const packedCli = path.join(packedPackage, "dist/index.js");
   const cliStat = await stat(packedCli);
   assert((cliStat.mode & 0o111) !== 0, "Packed CLI is not executable");
@@ -346,6 +353,49 @@ export const config = makeConfig(
   assert(
     parsedSchema.properties?.token?.writeOnly === true,
     "Packed json-schema missing writeOnly on secret field",
+  );
+
+  await writeFile(
+    path.join(consumerDir, "dual-arktype.env.ts"),
+    `
+import { scope, type } from "arktype";
+import { makeConfig, makeEnv, secretEnv } from "@atoc/genenvs";
+
+const scopes = scope({
+  Direct: {
+    pass: secretEnv("Direct secret"),
+  },
+});
+const EnvSchema = type({
+  nested: scopes.type("Direct"),
+});
+export const config = makeConfig(
+  makeEnv(EnvSchema, { nested: { pass: "DUAL_ARKTYPE_SECRET" } }),
+  { file: ".env", dirs: ["."], keys: [".nested.pass"] },
+);
+`,
+  );
+  const dualPreview = await run(
+    [packedCli, "generate", "dual-arktype", "--dry-run"],
+    consumerDir,
+  );
+  assert(
+    dualPreview.exitCode === 0,
+    `Dual arktype preview failed:\n${dualPreview.stderr}`,
+  );
+  assert(
+    !dualPreview.stdout.includes("DUAL_ARKTYPE_SECRET") &&
+      dualPreview.stdout.includes('NESTED_PASS="[REDACTED]"'),
+    `Dual arktype preview leaked secret:\n${dualPreview.stdout}`,
+  );
+  const dualSchema = await run(
+    [packedCli, "docs", "dual-arktype", "--format", "json-schema"],
+    consumerDir,
+  );
+  assert(
+    dualSchema.exitCode === 0 &&
+      !dualSchema.stdout.includes("DUAL_ARKTYPE_SECRET"),
+    `Dual arktype json-schema failed or leaked:\n${dualSchema.stdout}\n${dualSchema.stderr}`,
   );
 
   console.log(`Verified packed artifact (${packedFiles.length} entries)`);

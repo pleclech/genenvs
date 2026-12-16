@@ -316,7 +316,8 @@ describe("TOML Serialization", () => {
     });
     const input = {
       config: {
-        "space key": 'quote " slash \\ newline\n tab\t delete:\u007f',
+        "space key":
+          'quote " slash \\ winPath:C:\\temp newline\n tab\t delete:\u007f',
         'quote"key': "quoted",
         date,
         servers: [{ "host name": "primary", port: 5432 }],

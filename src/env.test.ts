@@ -541,4 +541,152 @@ describe("ENV Serialization", () => {
     expect(output).toContain('# Top-level API key\nAPI_KEY="public-label"');
     expect(output).toContain("# Pool size\nDB_MAX_CONNECTIONS=16");
   });
+
+  test("uppercases lowercase prefix and rejects invalid ENV identifiers", async () => {
+    const Schema = type({ host: "string" });
+    const env = makeEnv(Schema, { host: "localhost" });
+    const lowerPrefixConfig = makeConfig(env, {
+      file: "lower.env",
+      dirs: ["."],
+      keys: [".host"],
+      prefix: "app",
+    });
+
+    await generateEnv(lowerPrefixConfig, {
+      dryRun: true,
+      envName: "lower",
+      outputRoot: tempDir,
+      noEnvComments: true,
+      writer,
+    });
+    expect(writer.toString()).toBe('APP_HOST="localhost"\n');
+
+    const badPrefixConfig = makeConfig(env, {
+      file: "bad-prefix.env",
+      dirs: ["."],
+      keys: [".host"],
+      prefix: "APP\nINJECTED=1",
+    });
+    await expect(
+      generateEnv(badPrefixConfig, {
+        dryRun: true,
+        envName: "bad-prefix",
+        outputRoot: tempDir,
+        writer,
+      }),
+    ).rejects.toThrow(/invalid ENV key/);
+
+    const BadKeySchema = type({ "bad-key": "string" });
+    const badKeyConfig = makeConfig(makeEnv(BadKeySchema, { "bad-key": "x" }), {
+      file: "bad-key.env",
+      dirs: ["."],
+      keys: [".bad-key"],
+    });
+    await expect(
+      generateEnv(badKeyConfig, {
+        dryRun: true,
+        envName: "bad-key",
+        outputRoot: tempDir,
+        writer,
+      }),
+    ).rejects.toThrow(/invalid ENV key/);
+  });
+
+  test("handles double quotes paired with trailing backslash without corrupting subsequent ENV keys", async () => {
+    const Schema = type({ first: "string", second: "string" });
+    const env = makeEnv(Schema, { first: 'foo"bar\\', second: "ok" });
+    const target = join(tempDir, "trailing-backslash.env");
+    const config = makeConfig(env, {
+      file: "trailing-backslash.env",
+      dirs: ["."],
+      keys: [".first", ".second"],
+    });
+
+    await generateEnv(config, {
+      envName: "bs",
+      outputRoot: tempDir,
+      noEnvComments: true,
+    });
+    expect(await loadWithBun(target, ["FIRST", "SECOND"])).toEqual({
+      FIRST: 'foo"bar\\',
+      SECOND: "ok",
+    });
+
+    const unquotableConfig = makeConfig(
+      makeEnv(Schema, { first: 'foo"bar #cmt\\', second: "ok" }),
+      {
+        file: "unquotable.env",
+        dirs: ["."],
+        keys: [".first", ".second"],
+      },
+    );
+    await expect(
+      generateEnv(unquotableConfig, {
+        dryRun: true,
+        envName: "unquotable",
+        outputRoot: tempDir,
+        writer,
+      }),
+    ).rejects.toThrow(/Unsupported ENV string/);
+
+    const leadingQuoteConfig = makeConfig(
+      makeEnv(Schema, { first: "\"'`", second: "ok" }),
+      {
+        file: "leading-quote.env",
+        dirs: ["."],
+        keys: [".first", ".second"],
+      },
+    );
+    await expect(
+      generateEnv(leadingQuoteConfig, {
+        dryRun: true,
+        envName: "leading-quote",
+        outputRoot: tempDir,
+        writer,
+      }),
+    ).rejects.toThrow(/Unsupported ENV string/);
+  });
+
+  test("rejects carriage returns paired with quotes or backslashes while preserving valid line breaks", async () => {
+    const Schema = type({ value: "string" });
+    const rejected = ['a"b\rc', "a\\b\rc", 'foo"bar\r\nbaz'];
+    for (const val of rejected) {
+      const cfg = makeConfig(makeEnv(Schema, { value: val }), {
+        file: "cr.env",
+        dirs: ["."],
+        keys: [".value"],
+      });
+      await expect(
+        generateEnv(cfg, {
+          dryRun: true,
+          envName: "cr-reject",
+          outputRoot: tempDir,
+          writer,
+        }),
+      ).rejects.toThrow(/Unsupported ENV string/);
+    }
+
+    const RoundTripSchema = type({ nlWithQuote: "string", plainCr: "string" });
+    const target = join(tempDir, "valid-nl-cr.env");
+    const validCfg = makeConfig(
+      makeEnv(RoundTripSchema, {
+        nlWithQuote: 'a"b\nc',
+        plainCr: "plain\rline",
+      }),
+      {
+        file: "valid-nl-cr.env",
+        dirs: ["."],
+        keys: [".nlWithQuote", ".plainCr"],
+      },
+    );
+    await generateEnv(validCfg, {
+      envName: "valid-nl-cr",
+      outputRoot: tempDir,
+      noEnvComments: true,
+    });
+    expect(await loadWithBun(target, ["NLWITHQUOTE", "PLAINCR"])).toEqual({
+      NLWITHQUOTE: 'a"b\nc',
+      PLAINCR: "plain\rline",
+    });
+  });
 });

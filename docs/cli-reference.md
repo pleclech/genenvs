@@ -19,7 +19,7 @@ Jump to: [Global Options](#conventions--global-options) · [Options Index](#opti
 
 - **Syntax:** Options with values accept both `--flag value` and `--flag=value`.
 - **Module discovery:** When `--cwd` is omitted and the current directory has no `*.env.ts` files, `genenvs` automatically checks `./envs` and uses it if `./envs/*.env.ts` exists. `base.env.ts` is reserved for shared schemas/defaults (it must still `export const config` so `genenvs check` can validate it). Examples below assume `./envs/*.env.ts`, so `--cwd` is omitted; pass `--cwd <path>` when your modules live elsewhere.
-- **`--rebase` base path:** When `./envs` is auto-discovered, `--rebase` resolves relative to your current directory (so `--rebase . --flat` writes to the repo root). When `--cwd <dir>` is passed explicitly, `--rebase` resolves relative to `--cwd`.
+- **`--rebase` base path:** `--rebase <path>` always resolves relative to your current working directory (so `--rebase . --flat` always writes to the repo root, whether `./envs` is auto-discovered or `--cwd <dir>` is passed explicitly).
 
 | Exit Code | Meaning |
 | --- | --- |
@@ -29,8 +29,8 @@ Jump to: [Global Options](#conventions--global-options) · [Options Index](#opti
 
 | Flag | Applies To | Description |
 | --- | --- | --- |
-| `--cwd <path>` | All commands | Directory containing `*.env.ts` modules (default: `.`, auto-detects `./envs`) |
-| `--project <name>` | All except `init`, `list` | Filter to project(s); comma-separated or repeatable (`import` accepts 1 project; rejected on `docs --format json-schema`) |
+| `--cwd <path>` | All commands | Directory containing `*.env.ts` modules (default: `.`, auto-detects `./envs` except `init`/`import`) |
+| `--project <name>` | All except `init`, `list`, `help`, `version` | Filter to project(s); comma-separated or repeatable (`import` accepts 1 project; rejected on `docs --format json-schema`) |
 | `-v`, `--version` / `version` | Top-level | Print CLI version and exit |
 | `-h`, `--help` / `help [command]` | Top-level / per-command | Show global usage or help for a specific command (`genenvs <command> --help`) |
 
@@ -40,7 +40,7 @@ Jump to: [Global Options](#conventions--global-options) · [Options Index](#opti
 
 ### `genenvs init [dir]`
 
-**When to use it:** You are starting from scratch and want a working 4-file example setup (`base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`). Pass `[dir]` to choose the target folder (defaults to `env-examples`; pass `envs` to scaffold directly into `./envs`, which is auto-discovered without `--cwd`).
+**When to use it:** You are starting from scratch and want a working 4-file example setup (`base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`). Pass `[dir]` to choose a custom folder (defaults to `envs`, which is auto-discovered without `--cwd`).
 
 - **Flags:** `--dry-run`, `--cwd <path>`
 
@@ -49,20 +49,21 @@ Jump to: [Global Options](#conventions--global-options) · [Options Index](#opti
 bunx genenvs init --dry-run
 
 # Create ./envs/ directly (auto-discovered by check/diff/generate/exec without --cwd)
-bunx genenvs init envs
-
-# Or create ./env-examples/ (fails safely without overwriting if files already exist)
 bunx genenvs init
 
 # Validate and preview the scaffolded example right away
-bunx genenvs check --cwd env-examples
-bunx genenvs generate local --cwd env-examples --dry-run
+bunx genenvs check
+bunx genenvs generate local --dry-run
+
+# Or scaffold into a custom folder (fails safely without overwriting if files exist)
+bunx genenvs init my-envs
+bunx genenvs check --cwd my-envs
 ```
 
 Sample `genenvs init --dry-run` output:
 
 ```text
-Would create genenvs examples in: /path/to/project/env-examples
+Would create genenvs examples in: /path/to/project/envs
   base.env.ts
   local.env.ts
   prod.env.ts
@@ -72,11 +73,11 @@ Would create genenvs examples in: /path/to/project/env-examples
 Sample `genenvs init` output:
 
 ```text
-📁 Created directory: /path/to/project/env-examples
-📄 Created: /path/to/project/env-examples/base.env.ts
-📄 Created: /path/to/project/env-examples/local.env.ts
-📄 Created: /path/to/project/env-examples/prod.env.ts
-📄 Created: /path/to/project/env-examples/README.md
+📁 Created directory: /path/to/project/envs
+📄 Created: /path/to/project/envs/base.env.ts
+📄 Created: /path/to/project/envs/local.env.ts
+📄 Created: /path/to/project/envs/prod.env.ts
+📄 Created: /path/to/project/envs/README.md
 
 ✅ Successfully initialized genenvs examples!
 ```
@@ -90,7 +91,8 @@ Sample `genenvs init` output:
 - Environment names are auto-derived from `.env.<name>` and `<name>.env` (e.g. `.env.prod` → `prod.env.ts`). Generic names (`.env`, `.env.example`, `.env.sample`, `.env.template`, or `base`) default to `local` (`local.env.ts`). Use `name=file` pairs to set custom environment names.
 - Automatically detects secret-looking keys/values and emits `secretEnv(...)`. Detected plaintext secret values are **never** written into `*.env.ts`.
 - With `--extract-secrets-yaml <path|->` (single input file only), writes detected secret key/value pairs as `0600` YAML or streams pure YAML on stdout (`-`) so you can pipe straight into `sops`.
-- **Flags:** `--dry-run`, `--extract-secrets-yaml <path|->`, `--cwd <path>`, `--project <name>` *(at most 1 project)*
+- Fails safely without overwriting if `base.env.ts` or any target `<env>.env.ts` already exists.
+- **Flags:** `--dry-run`, `--extract-secrets-yaml <path|->`, `--cwd <path>`, `--project <name>` *(at most 1 project; `--cwd` defaults to `.`, so pass `--cwd envs` to match `init`'s auto-discovered `./envs` folder)*
 
 > [!WARNING]
 > Secret detection uses heuristic key/value matching (e.g. `PASSWORD`, `TOKEN`, `SECRET`, API key prefixes). Always review generated `*.env.ts` files before committing so custom-named secrets (such as `STRIPE_WHSEC` or `INTERNAL_SALT`) are converted to `secretEnv(...)`.
@@ -105,9 +107,9 @@ bunx genenvs import local=.env.local prod=.env.prod --cwd envs --project api
 # Preview without writing files
 bunx genenvs import .env.prod --dry-run
 
-# Import schema and pipe extracted secrets straight into sops (no plaintext file on disk)
+# Import schema and pipe extracted secrets straight into sops (requires envs/.sops.yaml)
 bunx genenvs import prod=.env.prod --cwd envs --extract-secrets-yaml - \
-  | (cd envs && sops -e --input-type yaml --output-type yaml /dev/stdin > secrets.prod.enc.yaml)
+  | (cd envs && sops -e --filename-override secrets.prod.enc.yaml --input-type yaml --output-type yaml /dev/stdin > secrets.prod.enc.yaml)
 ```
 
 Sample output (when secrets are detected; paths shortened for readability):
@@ -135,6 +137,8 @@ bunx genenvs list
 Output:
 
 ```text
+Changed working directory to: /path/to/project/envs
+
 Available projects:
 ------------------
 
@@ -168,6 +172,7 @@ bunx genenvs check --cwd packages/api/envs --project api
 Output:
 
 ```text
+Changed working directory to: /path/to/project/envs
 ✓ base
 ✓ local
 ✓ prod
@@ -220,7 +225,7 @@ Output:
 
 **When to use it:** In CI or pre-commit checks, to compare what `<env>.env.ts` would render against the output files previously written by `genenvs generate` on disk (e.g. `api/.env` or `config.yaml`, ignoring generated timestamp headers). Exits `0` when in sync, `1` on drift or missing output files.
 
-- Redacts `.env` secret keys read from disk before diffing; refuses secret-bearing non-`.env` files on disk (to check drift on other formats when secrets exist, filter non-secret targets with `--project <name>` or compare environments in memory with `genenvs diff <left> <right>`).
+- Redacts `.env` secret keys read from disk before diffing (including removed/renamed disk keys matching secret heuristics); refuses secret-bearing non-`.env` files on disk (to check drift on other formats when secrets exist, filter non-secret targets with `--project <name>` or compare environments in memory with `genenvs diff <left> <right>`).
 - `--all` checks every `<env>.env.ts` (automatically skipping `base.env.ts` and `*.override.env.ts`).
 - **Flags:** `--disk`, `--all`, `--rebase <path>`, `--flat`, `--no-env-comments`, `--cwd <path>`, `--project <name>`
 
@@ -303,9 +308,9 @@ Querying a schema dot-path (`.db.host`) lists non-`.env` targets as well (e.g. `
 
 | `--format` value | Output | Secret handling |
 | --- | --- | --- |
-| `md` *(default)* | Markdown table with defaults, source env, and descriptions | `[REDACTED]` |
-| `env-example` | `.env.example` template with `# description` comments | Empty value (`API_KEY=`) + `# Secret (source: ...)` |
-| `json-schema` | Sanitized JSON Schema (falls back to generic JSON Schema types for custom constraints; `--project` not allowed) | `writeOnly: true`, default omitted |
+| `md` *(default)* | Markdown table with defaults, source env, and descriptions *(reads `.env` targets)* | `[REDACTED]` |
+| `env-example` | `.env.example` template with `# description` comments *(reads `.env` targets)* | Empty value (`API_KEY=`) + `# Secret (source: ...)` |
+| `json-schema` | Sanitized JSON Schema from full ArkType schema (falls back to generic JSON Schema types for custom constraints; `--project` not allowed) | `writeOnly: true`, default omitted |
 
 ```bash
 bunx genenvs docs prod
@@ -347,7 +352,7 @@ DB_PORT=5432
 | --- | --- |
 | `--dry-run` | Preview rendered file contents on stdout without writing to disk (`[REDACTED]` for secrets) |
 | `--watch` | Watch `*.env.ts` files and regenerate automatically on changes (cannot combine with stdin `--secrets-* -`) |
-| `--rebase <path>` | Resolve `<path>` relative to `--cwd` and write under `<path>/.envs/<dirs>/<file>` |
+| `--rebase <path>` | Resolve `<path>` relative to your current directory and write under `<path>/.envs/<dirs>/<file>` |
 | `--flat` | Write all files directly under `<path>/<file>` with no `.envs` or `dirs` subdirectories (requires `--rebase`; rejects duplicate destinations) |
 | `--no-env-comments` | Omit generated timestamp headers across all formats and `.describe()` field comments in `.env` files |
 | `--allow-plaintext-secrets` | Permit writing fields marked `secret: true` (enforces `0600` file mode on secret-bearing files) |
@@ -453,6 +458,7 @@ When a required secret is missing, `--verify` exits with code `1` and marks miss
 **When to use them:** You want to feed decrypted `KEY/value` secrets into `generate`, `manifest`, `kubernetes`, `exec`, `secrets`, or `explain` from a file or stdin (`-`) without exporting them into your shell environment.
 
 - Pass at most **one** of `--secrets-yaml`, `--secrets-json`, or `--secrets-env`.
+- Prefer `--secrets-yaml` or `--secrets-json` (or `genenvs exec`) for secrets containing both quotes (`"`) and `$`, since `genenvs generate`'s `.env` quoting escapes `$` (`\$`) for Bun's `.env` loader and does not round-trip identically through standard dotenv parsers.
 - See [Managing Secrets](./secrets.md) for copy-pasteable recipes with `sops`, Vault, AWS Secrets Manager, 1Password, Bitwarden, and KeePassXC.
 
 ---
@@ -581,7 +587,7 @@ See [Delivery Adapters](./delivery-adapters.md#2-kubernetes-genenvs-kubernetes) 
 | --- | --- | --- |
 | `--all` | [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Check every `<env>.env.ts` against disk (skips `base.env.ts` and `*.override.env.ts`) |
 | `--allow-plaintext-secrets` | [`generate`](#genenvs-generate-env), [`manifest`](#genenvs-manifest-env), [`kubernetes`](#genenvs-kubernetes-env), [`exec`](#genenvs-exec-env----command) | Permit `secret: true` fields in rendered or delivered output |
-| `--cwd <path>` | All commands | Directory containing `*.env.ts` modules (default: `.`, auto-detects `./envs`) |
+| `--cwd <path>` | All commands | Directory containing `*.env.ts` modules (default: `.`, auto-detects `./envs` except `init`/`import`) |
 | `--disk` | [`diff`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Compare rendered files against previously generated files on disk |
 | `--dry-run` | [`generate`](#genenvs-generate-env), [`init`](#genenvs-init-dir), [`import`](#genenvs-import-file--namefile) | Preview rendered or scaffolded files without writing to disk |
 | `--extract-secrets-yaml <path\|->` | [`import`](#genenvs-import-file--namefile) | Emit detected secrets as `0600` YAML or stdout (`-`) during single-file `import` |
@@ -591,7 +597,7 @@ See [Delivery Adapters](./delivery-adapters.md#2-kubernetes-genenvs-kubernetes) 
 | `--namespace <name>` | [`kubernetes`](#genenvs-kubernetes-env) | Set `metadata.namespace` on generated resources |
 | `--no-env-comments` | [`generate`](#genenvs-generate-env), [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Omit generated timestamp headers across formats and `.env` field comments |
 | `--only <mode>` | [`kubernetes`](#genenvs-kubernetes-env) | Emit `all` *(default)*, `configmap`, `secret`, `external-secret`, or `gitops` |
-| `--project <name>` | All except `init`, `list` | Filter to project(s) (`import` max 1; rejected on `docs --format json-schema`) |
+| `--project <name>` | All except `init`, `list`, `help`, `version` | Filter to project(s) (`import` max 1; rejected on `docs --format json-schema`) |
 | `--rebase <path>` | [`generate`](#genenvs-generate-env), [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Write/compare outputs under `<path>/.envs` instead of `--cwd` |
 | `--remote-key-prefix <prefix>` | [`kubernetes`](#genenvs-kubernetes-env) | `remoteRef.key` prefix, default `<env>/<project>` (only with `--only external-secret` or `gitops`) |
 | `--secret-store <name>` | [`kubernetes`](#genenvs-kubernetes-env) | `spec.secretStoreRef.name`, default `default` (only with `--only external-secret` or `gitops`) |
@@ -613,9 +619,9 @@ See [Delivery Adapters](./delivery-adapters.md#2-kubernetes-genenvs-kubernetes) 
 
 | Error / Symptom | Why it happens | Fix |
 | --- | --- | --- |
-| `<env>: environment module could not be loaded` | `<env>.env.ts` failed to import, didn't `export const config`, or `--cwd` points to the wrong folder | Pass `--cwd envs` (or the directory with `*.env.ts`) and run `bun ./envs/<env>.env.ts` to inspect the stack trace |
-| ArkType schema validation error (e.g. `database.port must be an integer (was "abc")`) | An override or `envVar()` / `process.env` value does not match your ArkType schema type | Fix the value in `<env>.env.ts` or check your shell's exported env var |
-| `Calling .configure(...) after .default(...)` | ArkType 3 requires `.describe()`/`.configure()` before `.default()` | Move `.describe(...)` and `.configure(...)` before `.default(...)` |
+| `<env>: environment module could not be loaded` / `environment file not found` / `module must export 'config'` | `<env>.env.ts` is missing, didn't `export const config`, failed to import/validate (CLI hides raw traces to avoid leaking secrets in CI logs), or `--cwd` points to the wrong folder | Pass `--cwd <dir>` if modules are not in `./envs`, check `export const config`, and run `bun ./envs/<env>.env.ts` locally to inspect import/validation errors |
+| ArkType schema validation error when running `bun ./envs/<env>.env.ts` or `makeEnv(...)` (e.g. `database.port must be a number`) | An override or `envVar()` / `process.env` value does not match your ArkType schema type | Fix the value in `<env>.env.ts` or check your shell's exported env var |
+| `TypeError: ...configure is not a function` (calling `.configure(...)` after `.default(...)`) | ArkType 3 requires `.describe()`/`.configure()` before `.default()` | Move `.describe(...)` and `.configure(...)` before `.default(...)` |
 | `bunx genenvs` fails in a fresh folder | `@atoc/genenvs` is scoped; `bunx genenvs` needs a local install first | Run `bun add -d @atoc/genenvs` first, or `bunx -p @atoc/genenvs genenvs <cmd>` |
 
 ### Secrets & Policy
@@ -631,7 +637,7 @@ See [Delivery Adapters](./delivery-adapters.md#2-kubernetes-genenvs-kubernetes) 
 
 | Error / Symptom | Why it happens | Fix |
 | --- | --- | --- |
-| `genenvs exec` / `kubernetes` exports no variables | Both commands only read `.env` export targets (`file: ".env"`), skipping `.yaml`/`.toml`/`.js`/`.ts` targets | Add a `file: ".env"` export target in `makeConfig(...)`, or use `genenvs generate` |
+| `genenvs exec` / `kubernetes` / `docs` (`md` or `env-example`) fails or exports no variables | These commands only read `.env` export targets (`file: ".env"`), skipping `.yaml`/`.toml`/`.js`/`.ts` targets | Add a `file: ".env"` export target in `makeConfig(...)`, or use `genenvs generate` (or `docs --format json-schema`) |
 | Path safety error (`..`, absolute path, symlink, or overwriting `.env.ts`) | Destination resolves outside the target root or targets a source/symlink path | Keep `dirs` and `file` relative inside the project root (or use `--rebase <dir>`) |
 | `--flat can only be used with --rebase` | `--flat` requires an explicit `--rebase <dir>` target root | Pass `--rebase ./out --flat` |
 | `diff --disk` refuses secret-bearing non-`.env` file | Disk drift checking only redacts secrets in `.env` files | Filter non-secret projects with `--project <name>`, or run in-memory `genenvs diff <left> <right>` |

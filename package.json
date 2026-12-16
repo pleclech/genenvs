@@ -26,7 +26,7 @@
     "lint:fix": "biome check --write .",
     "format": "biome format .",
     "format:fix": "biome format --write .",
-    "build": "rm -rf ./dist && bun build src/index.ts --target=bun --outdir=./dist/ && tsc -p tsconfig.build.json",
+    "build": "rm -rf ./dist && bun build src/index.ts --target=bun --outdir=./dist/ --external arktype && tsc -p tsconfig.build.json",
     "build:binary": "bun build src/index.ts --compile --minify --outfile=./dist/genenvs",
     "artifact:check": "bun scripts/verify-artifact.ts",
     "release:check": "bun install --frozen-lockfile && bun run typecheck && bun run lint && bun run format && bun run test && bun run build && bun run artifact:check",

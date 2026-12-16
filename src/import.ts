@@ -1,5 +1,6 @@
 import { chmod, lstat, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { assertNoSymlinkedAncestors } from "./render";
 import { serializeYamlObject } from "./yaml";
 
 export type ParsedDotEnvEntry = {
@@ -23,11 +24,11 @@ type InferredFieldType = "boolean" | "integer" | "number" | "string";
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SECRET_KEY_PATTERN =
-  /(?:^|_)(?:SECRET|TOKEN|PASS|PASSWORD|PASSWD|PWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH|CREDENTIAL|CREDENTIALS|JWT|SIGNING_?KEY|ENCRYPTION_?KEY|MASTER_?KEY|CLIENT_?SECRET|WEBHOOK_?SECRET|DATABASE_URL|DB_URL|REDIS_URL|MONGO_?URI|DSN|CERT|CERTIFICATE|SSH_KEY)(?:$|_)/i;
+  /(?:^|_)(?:SECRETS?|TOKENS?|PASS(?:WORDS?|WDS?)?|PWD|API_?KEYS?|PRIVATE_?KEYS?|ACCESS_?KEYS?|AUTH|CREDENTIALS?|JWT|SIGNING_?KEYS?|ENCRYPTION_?KEYS?|MASTER_?KEYS?|CLIENT_?SECRETS?|WEBHOOK_?SECRETS?|DATABASE_URL|DB_URL|REDIS_URL|MONGO_?URI|DSN|CERTS?|CERTIFICATES?|SSH_KEYS?)(?:$|_)/i;
 const SECRET_VALUE_PATTERN =
   /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|^(?:gh[pousr]_|github_pat_|sk_(?:live|test)_|AKIA[0-9A-Z]{16}|xox[baprs]-)|[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@|^eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$)/;
 
-function unescapeDoubleQuoted(raw: string): string {
+export function unescapeDoubleQuoted(raw: string): string {
   let out = "";
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
@@ -175,7 +176,17 @@ export function isLikelySecret(
   values: readonly string[],
 ): boolean {
   if (SECRET_KEY_PATTERN.test(key)) return true;
-  return values.some((value) => SECRET_VALUE_PATTERN.test(value));
+  return values.some((value) => {
+    if (SECRET_VALUE_PATTERN.test(value)) return true;
+    for (const line of value.split(/\r\n|\n|\r/)) {
+      if (!line) continue;
+      if (SECRET_VALUE_PATTERN.test(line)) return true;
+      for (const token of line.split(/[\s,;="']+/).filter(Boolean)) {
+        if (SECRET_VALUE_PATTERN.test(token)) return true;
+      }
+    }
+    return false;
+  });
 }
 
 export function inferFieldType(values: readonly string[]): InferredFieldType {
@@ -204,8 +215,10 @@ export function inferFieldType(values: readonly string[]): InferredFieldType {
   if (
     values.every(
       (value) =>
-        /^(?:0|-?[1-9]\d*)(?:\.\d+)?$/.test(value) &&
-        Number.isFinite(Number(value)),
+        (/^(?:0|-?[1-9]\d*)\.\d+$/.test(value) &&
+          Number.isFinite(Number(value))) ||
+        (/^(?:0|-?[1-9]\d*)$/.test(value) &&
+          Number.isSafeInteger(Number(value))),
     )
   ) {
     return "number";
@@ -299,7 +312,11 @@ async function resolveInputPath(
   return fromCaller;
 }
 
-async function validateImportTargetDir(cwd: string): Promise<void> {
+async function validateImportTargetDir(
+  cwd: string,
+  inputBaseDir: string,
+): Promise<void> {
+  await assertNoSymlinkedAncestors(inputBaseDir, cwd, `Cannot import: ${cwd}`);
   try {
     const targetStat = await lstat(cwd);
     if (targetStat.isSymbolicLink()) {
@@ -366,7 +383,7 @@ export async function runImport(options: ImportOptions): Promise<void> {
     );
   }
 
-  await validateImportTargetDir(cwd);
+  await validateImportTargetDir(cwd, inputBaseDir);
 
   const parsedInputs: Array<{
     envName: string;
@@ -539,6 +556,11 @@ export const config = baseConfig.withEnv(${envVarIdent});
       : undefined;
 
   if (secretOutPath) {
+    await assertNoSymlinkedAncestors(
+      inputBaseDir,
+      secretOutPath,
+      `Cannot extract secrets: ${secretOutPath}`,
+    );
     if (outputFiles.some((file) => path.resolve(file.path) === secretOutPath)) {
       throw new Error(
         `Cannot extract secrets: ${secretOutPath} conflicts with a generated module`,
@@ -601,7 +623,10 @@ export const config = baseConfig.withEnv(${envVarIdent});
         process.stdout.write(yamlContent);
       } else if (secretOutPath) {
         await mkdir(path.dirname(secretOutPath), { recursive: true });
-        await writeFile(secretOutPath, yamlContent, { mode: 0o600 });
+        await writeFile(secretOutPath, yamlContent, {
+          mode: 0o600,
+          flag: "wx",
+        });
         await chmod(secretOutPath, 0o600);
         logStatus(
           `Extracted ${extractedKeys.length} secret(s) (mode 0600): ${secretOutPath}`,

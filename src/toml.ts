@@ -20,7 +20,7 @@ type TomlSection = {
 
 function quoteTomlString(value: string): string {
   return JSON.stringify(value)
-    .replace(/\\t/g, "\\u0009")
+    .replace(/\\./g, (seq) => (seq === "\\t" ? "\\u0009" : seq))
     .replace(/\u007f/g, "\\u007F");
 }
 

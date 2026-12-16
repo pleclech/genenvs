@@ -10,7 +10,14 @@ Jump to: [Schemas](#schemas--environment-variables) · [Build & Render](#build-r
 
 ## Schemas & Environment Variables
 
-- `type`, `ArkErrors`: Re-exported from `arktype`.
+| Helper | Where to use | Evaluated | Secret / Redacted? |
+| --- | --- | --- | --- |
+| `envVar("VAR", fallback)` | Schema `.default(...)` in `base.env.ts` | Lazy (`makeEnv()` time) | No (public config) |
+| `getEnvVar("VAR", fallback)` | Direct values in `<env>.env.ts` overrides | Immediate (import time) | No (public config) |
+| `secretEnv("VAR", desc?)` | Required secret string field in schema | Lazy (`makeEnv()` time) | Yes (`[REDACTED]`, needs opt-in) |
+| `secretEnvVar("VAR")` | Custom schema `.default(...)` with `.configure({ secret: true, sourceEnv: "VAR" })` | Lazy (`makeEnv()` time) | Yes (when paired with `secret: true`) |
+
+- `type`, `scope`, `ArkErrors`: Re-exported from `arktype`.
 - `envVar(name, defaultValue)`: Returns a default thunk evaluated when `makeEnv(...)` validates the schema (rather than at schema-definition time), reading `process.env[name]` coerced to `typeof defaultValue` (`string | number | boolean`). Throws on malformed numeric or boolean values when set.
 - `getEnvVar(name, defaultValue)`: Reads and coerces `process.env[name]` immediately. Throws on malformed numeric or boolean values when set.
 - `secretEnv(name, description?)`: Shorthand for `type("string").configure({ secret: true, sourceEnv: name, description }).default(secretEnvVar(name))`.
@@ -38,7 +45,7 @@ generateEnvByName(options: GenerateEnvByNameOptions): Promise<void>
 - `makeConfig(env, ...exports)`: Binds export targets (deduplicating `file` and `files`) and returns `{ env, paths, withEnv }`; `withEnv` returns a new config without mutating the base.
 - `renderEnv(config, options)`: Renders all configured files in memory without touching disk and returns `readonly RenderedEnvFile[]` (`{ path, content, project, format, hasSecrets?, variables? }`). Each entry in `variables` is a `RenderedEnvVariable` (`{ name, value, secret, sourceEnv?, description? }`).
 - `generateEnv(config, options)`: Writes generated files for a `config` object with path validation, temp-file staging, and rollback on failure.
-- `generateEnvByName(options)`: Loads `./<envName>.env.ts` from `options.cwd ?? process.cwd()` and calls `generateEnv(...)`.
+- `generateEnvByName(options)`: Loads `./<envName>.env.ts` from `options.cwd ?? process.cwd()` (unlike the CLI, does not auto-discover `./envs`) and calls `generateEnv(...)`.
 
 ### `RenderEnvOptions`
 
@@ -74,7 +81,7 @@ Accepts the same options as `GenerateEnvOptions` (except `fileIndent`, `sourceMo
 
 | Option | Type | Required | Description |
 | --- | --- | :---: | --- |
-| `cwd?` | `string` | No | Directory containing `./<envName>.env.ts` (defaults to `process.cwd()`) |
+| `cwd?` | `string` | No | Directory containing `./<envName>.env.ts` (defaults to `process.cwd()`; does not auto-discover `./envs`) |
 
 <details>
 <summary>Deprecated APIs (legacy compatibility)</summary>
@@ -202,7 +209,7 @@ try {
 
 - `VERSION` (`string`): Package CLI/SDK version string.
 - `getSchemaDescriptions(schema): Record<string, { description: string; secret: boolean; sourceEnv?: string }>`: Extracts `.describe(...)` and secret metadata annotations keyed by dot-path from an ArkType schema.
-- **Additional TypeScript types:** `RenderedEnvFormat`, `SecretRenderPolicy`, `RenderedEnvVariable`, `ExportEnv`, `ExportEnvSchema`, `DeepPartial`, `DeepPartialReadonly`, `PathsToStringProps`, `Prettify`.
+- **Additional TypeScript types:** `RenderedEnvFile`, `RenderedEnvFormat`, `SecretRenderPolicy`, `RenderedEnvVariable`, `DotPaths`, `ExportEnv`, `ExportEnvSchema`, `DeepPartial`, `DeepPartialReadonly`, `PathsToStringProps`, `Prettify`.
 
 <details>
 <summary>Low-level path &amp; string helpers</summary>

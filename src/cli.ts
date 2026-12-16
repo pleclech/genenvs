@@ -4,11 +4,28 @@ import path from "node:path";
 import { Glob } from "bun";
 import { printDiffContent, printUnifiedHunkDiff } from "./diff";
 import { escapeCommentControlCharacters, quoteEnvString } from "./env";
-import { parseDotEnv, runImport } from "./import";
-import { runInit } from "./init";
-import { generateEnv, renderEnv, validateDestinationPath } from "./render";
-import { getSchemaDescriptions } from "./schema";
 import {
+  isLikelySecret,
+  parseDotEnv,
+  runImport,
+  unescapeDoubleQuoted,
+} from "./import";
+import { runInit } from "./init";
+import {
+  assertNoSymlinkedAncestors,
+  generateEnv,
+  renderEnv,
+  validateDestinationPath,
+} from "./render";
+import {
+  getSchemaDescriptions,
+  getSchemaIndexSecretRules,
+  getValueFromPath,
+  resolveSchemaSecretMetadata,
+  type SchemaIndexSecretRule,
+} from "./schema";
+import {
+  getMissingSecretEnvName,
   getSecretValue,
   hasMissingSecret,
   isMissingSecret,
@@ -43,6 +60,8 @@ const INITIAL_SCRIPT_PATH =
 
 const loadedEnvironmentConfigs = new Map<string, ExportEnv<ExportEnvSchema>>();
 
+class SafeCliError extends Error {}
+
 function validateEnvironmentName(envName: string): void {
   if (
     envName.length === 0 ||
@@ -52,7 +71,7 @@ function validateEnvironmentName(envName: string): void {
     envName.includes("\\") ||
     envName.includes("\0")
   ) {
-    throw new Error(`invalid environment name: ${envName}`);
+    throw new SafeCliError(`invalid environment name: ${envName}`);
   }
 }
 
@@ -93,10 +112,23 @@ async function loadEnvironmentConfig(
   const modPath = path.resolve(baseDir, modName);
   let envConfig = loadedEnvironmentConfigs.get(modPath);
   if (!envConfig) {
+    try {
+      await stat(modPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new SafeCliError(
+          `${envName}: environment file not found (${modName})`,
+        );
+      }
+      throw error;
+    }
+
     const mod = await import(modPath);
     const importedConfig = mod.config as ExportEnv<ExportEnvSchema> | undefined;
     if (!importedConfig) {
-      throw new Error(`No config found for ${envName}`);
+      throw new SafeCliError(
+        `${envName}: module must export 'config' (add 'export const config = makeConfig(...)')`,
+      );
     }
 
     const snapshot = snapshotEnvironmentConfig(importedConfig);
@@ -172,7 +204,7 @@ type DocsFormat = "md" | "env-example" | "json-schema";
 
 const KUBERNETES_NAMESPACE_PATTERN = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const KUBERNETES_SUBDOMAIN_PATTERN =
-  /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
+  /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$/;
 const VALUE_OPTIONS = new Set([
   "--cwd",
   "--project",
@@ -271,8 +303,13 @@ async function loadEnvironmentForCli(
 ): ReturnType<typeof loadEnvironmentConfig> {
   try {
     return await loadEnvironmentConfig(envName, baseDir);
-  } catch {
-    throw new Error(`${envName}: environment module could not be loaded`);
+  } catch (error) {
+    if (error instanceof SafeCliError) {
+      throw error;
+    }
+    throw new Error(
+      `${envName}: environment module could not be loaded (run 'bun ${envName}.env.ts' in your env directory to inspect the full error)`,
+    );
   }
 }
 
@@ -628,35 +665,77 @@ function stripGeneratedTimestampHeader(content: string): string {
   );
 }
 
-function hasClosingQuote(segment: string, quoteChar: string): boolean {
+function findClosingQuoteIndexInSegment(
+  segment: string,
+  quoteChar: string,
+): number {
   for (let i = 0; i < segment.length; i++) {
     const ch = segment[i];
-    if (quoteChar !== "'" && ch === "\\") {
+    if (quoteChar === '"' && ch === "\\") {
       i++;
       continue;
     }
-    if (ch === quoteChar) return true;
+    if (ch === quoteChar) return i;
   }
-  return false;
+  return -1;
+}
+
+function hasClosingQuote(segment: string, quoteChar: string): boolean {
+  return findClosingQuoteIndexInSegment(segment, quoteChar) !== -1;
+}
+
+function extractUnquotedEnvValue(rhs: string): string {
+  const trimmed = rhs.trimStart();
+  if (
+    trimmed.startsWith('"') ||
+    trimmed.startsWith("'") ||
+    trimmed.startsWith("`")
+  ) {
+    const q = trimmed[0];
+    const closeIdx = findClosingQuoteIndexInSegment(trimmed.slice(1), q);
+    const raw =
+      closeIdx !== -1
+        ? trimmed.slice(1, 1 + closeIdx)
+        : trimmed.slice(1).trimEnd();
+    return q === '"' ? unescapeDoubleQuoted(raw) : raw;
+  }
+
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === "#" && (i === 0 || /\s/.test(trimmed[i - 1]))) {
+      return trimmed.slice(0, i).trimEnd();
+    }
+  }
+  return trimmed.trimEnd();
+}
+
+function normalizeDiskKeyForSecretCheck(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[^A-Za-z0-9_]+/g, "_");
 }
 
 function redactEnvDiskSecrets(
   content: string,
   secretVarNames: ReadonlySet<string>,
+  knownPublicVarNames: ReadonlySet<string> = new Set(),
 ): string {
-  if (secretVarNames.size === 0) return content;
-
-  const lines = content.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const hasBom = content.startsWith("\uFEFF");
+  const normalized = hasBom ? content.slice(1) : content;
+  const lines = normalized.match(/[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+$/g) ?? [];
   const output: string[] = [];
   let multilineQuote: string | null = null;
 
-  for (const rawLine of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
     const lineEnding = rawLine.endsWith("\r\n")
       ? "\r\n"
       : rawLine.endsWith("\n")
         ? "\n"
-        : "";
+        : rawLine.endsWith("\r")
+          ? "\r"
+          : "";
     const lineBody = rawLine.slice(0, rawLine.length - lineEnding.length);
+    const bomPrefix = i === 0 && hasBom ? "\uFEFF" : "";
 
     if (multilineQuote !== null) {
       if (hasClosingQuote(lineBody, multilineQuote)) {
@@ -666,26 +745,367 @@ function redactEnvDiskSecrets(
     }
 
     const match = lineBody.match(
-      /^([ \t]*(?:export[ \t]+)?)([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$/,
+      /^([ \t]*(?:export[ \t]+)?)("[^"\r\n]+"|'[^'\r\n]+'|[^\s=#][^=\r\n]*?)[ \t]*=(.*)$/,
     );
-    if (match && secretVarNames.has(match[2])) {
+    if (match) {
       const prefix = match[1];
-      const name = match[2];
+      const rawName = match[2];
+      const name =
+        (rawName.startsWith('"') && rawName.endsWith('"')) ||
+        (rawName.startsWith("'") && rawName.endsWith("'"))
+          ? rawName.slice(1, -1)
+          : rawName.trimEnd();
       const rhs = match[3].trimStart();
-      output.push(`${prefix}${name}="[REDACTED]"${lineEnding}`);
-      if (rhs.startsWith('"') || rhs.startsWith("'") || rhs.startsWith("`")) {
+      const normalizedName = normalizeDiskKeyForSecretCheck(name);
+      const unquotedRhs = extractUnquotedEnvValue(rhs);
+      const isKnownPublic = knownPublicVarNames.has(name);
+      const keyForSecretCheck = isKnownPublic ? "" : normalizedName;
+      const shouldRedact =
+        secretVarNames.has(name) ||
+        isLikelySecret(keyForSecretCheck, unquotedRhs ? [unquotedRhs] : []);
+
+      if (
+        !shouldRedact &&
+        (rhs.startsWith('"') || rhs.startsWith("'") || rhs.startsWith("`"))
+      ) {
         const quoteChar = rhs[0];
         if (!hasClosingQuote(rhs.slice(1), quoteChar)) {
-          multilineQuote = quoteChar;
+          const collected = [rhs.slice(1)];
+          let endIndex = lines.length - 1;
+          for (let j = i + 1; j < lines.length; j++) {
+            const lookLine = lines[j].replace(/(?:\r\n|\n|\r)$/, "");
+            const closeIdx = findClosingQuoteIndexInSegment(
+              lookLine,
+              quoteChar,
+            );
+            if (closeIdx !== -1) {
+              collected.push(lookLine.slice(0, closeIdx));
+              endIndex = j;
+              break;
+            }
+            collected.push(lookLine);
+          }
+          const fullRaw = collected.join("\n");
+          const unescapedBody =
+            quoteChar === '"' ? unescapeDoubleQuoted(fullRaw) : fullRaw;
+          const candidates = [
+            unescapedBody,
+            ...unescapedBody.split(/\r?\n/),
+          ].filter((part) => part.length > 0);
+          if (isLikelySecret(keyForSecretCheck, candidates)) {
+            output.push(
+              `${bomPrefix}${prefix}${rawName}="[REDACTED]"${lineEnding}`,
+            );
+            i = endIndex;
+            continue;
+          }
         }
       }
+
+      if (shouldRedact) {
+        output.push(
+          `${bomPrefix}${prefix}${rawName}="[REDACTED]"${lineEnding}`,
+        );
+        if (rhs.startsWith('"') || rhs.startsWith("'") || rhs.startsWith("`")) {
+          const quoteChar = rhs[0];
+          if (!hasClosingQuote(rhs.slice(1), quoteChar)) {
+            multilineQuote = quoteChar;
+          }
+        }
+        continue;
+      }
+    }
+
+    const commentKvMatch = lineBody.match(
+      /^([ \t]*#+[ \t]*(?:export[ \t]+)?)("[^"\r\n]+"|'[^'\r\n]+'|[^\s=#][^=\r\n]*?)[ \t]*=(.*)$/,
+    );
+    if (commentKvMatch) {
+      const commentPrefix = commentKvMatch[1];
+      const rawName = commentKvMatch[2];
+      const name =
+        (rawName.startsWith('"') && rawName.endsWith('"')) ||
+        (rawName.startsWith("'") && rawName.endsWith("'"))
+          ? rawName.slice(1, -1)
+          : rawName.trimEnd();
+      const rhs = commentKvMatch[3].trimStart();
+      const keyForSecretCheck = knownPublicVarNames.has(name)
+        ? ""
+        : normalizeDiskKeyForSecretCheck(name);
+      const unquotedRhs = extractUnquotedEnvValue(rhs);
+      if (
+        secretVarNames.has(name) ||
+        isLikelySecret(keyForSecretCheck, unquotedRhs ? [unquotedRhs] : [])
+      ) {
+        output.push(
+          `${bomPrefix}${commentPrefix}${rawName}="[REDACTED]"${lineEnding}`,
+        );
+        if (rhs.startsWith('"') || rhs.startsWith("'") || rhs.startsWith("`")) {
+          const quoteChar = rhs[0];
+          if (!hasClosingQuote(rhs.slice(1), quoteChar)) {
+            multilineQuote = quoteChar;
+          }
+        }
+        continue;
+      }
+    }
+
+    const nonCommentTrimmed = lineBody.replace(/^[ \t]*#+[ \t]*/, "").trim();
+    if (
+      nonCommentTrimmed &&
+      isLikelySecret("", [
+        nonCommentTrimmed,
+        unescapeDoubleQuoted(nonCommentTrimmed),
+      ])
+    ) {
+      const commentLeader = lineBody.match(/^[ \t]*#+[ \t]*/)?.[0] ?? "";
+      output.push(`${bomPrefix}${commentLeader}[REDACTED]${lineEnding}`);
       continue;
     }
 
-    output.push(rawLine);
+    output.push(`${bomPrefix}${rawLine}`);
   }
 
   return output.join("");
+}
+
+function hasLikelyPlaintextSecretsInDiskFile(
+  rawDiskContent: string,
+  renderedContent: string,
+): boolean {
+  const normalizedDisk = stripGeneratedTimestampHeader(rawDiskContent);
+  const normalizedRendered = stripGeneratedTimestampHeader(renderedContent);
+  const renderedLines = new Set(
+    normalizedRendered.split(/\r?\n/).map((line) => line.trim()),
+  );
+  const keyValuePairPattern =
+    /(?:^|[{[,;\s])(?:-\s+)?(?:\[\s*)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([A-Za-z0-9_.-]+))(?:\s*\])?[ \t]*[:=][ \t]*(\[REDACTED\]|<REDACTED>|"""|'''|"(?:\\.|[^"])*(?:"|$)|'(?:\\.|[^'])*(?:'|$)|`(?:\\.|[^`])*(?:`|$)|[^,}\]{[\s"'`;#]*(?:[ \t]+[^,}\]{[\s"'`;#]+)*)/g;
+
+  const redactedTokens = new Set([
+    "",
+    "[REDACTED]",
+    "<REDACTED>",
+    "REDACTED",
+    "null",
+    "undefined",
+    "{",
+    "[",
+    "}",
+    "]",
+  ]);
+
+  const unquoteDiskLiteral = (rawVal: string): string => {
+    if (rawVal === '""' || rawVal === "''" || rawVal === "``") return "";
+    if (
+      (rawVal.startsWith('"') && rawVal.endsWith('"') && rawVal.length >= 2) ||
+      (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2) ||
+      (rawVal.startsWith("`") && rawVal.endsWith("`") && rawVal.length >= 2)
+    ) {
+      return rawVal.slice(1, -1);
+    }
+    if (
+      rawVal.startsWith('"') ||
+      rawVal.startsWith("'") ||
+      rawVal.startsWith("`")
+    ) {
+      return rawVal.length > 1 ? rawVal.slice(1) : rawVal;
+    }
+    return rawVal;
+  };
+
+  const containsSecretValue = (text: string): boolean => {
+    const trimmedText = text.trim();
+    if (!trimmedText) return false;
+    if (
+      !redactedTokens.has(trimmedText) &&
+      isLikelySecret("", [trimmedText, unescapeDoubleQuoted(trimmedText)])
+    ) {
+      return true;
+    }
+    const strippedPrefix = trimmedText
+      .replace(/^(?:#|\/\/|\*+|-\s+)+/, "")
+      .trim();
+    if (
+      strippedPrefix &&
+      !redactedTokens.has(strippedPrefix) &&
+      isLikelySecret("", [strippedPrefix, unescapeDoubleQuoted(strippedPrefix)])
+    ) {
+      return true;
+    }
+    for (const litMatch of text.matchAll(
+      /"((?:\\.|[^"])*)"|'((?:\\.|[^'])*)'|`((?:\\.|[^`])*)`/g,
+    )) {
+      const inner = litMatch[1] ?? litMatch[2] ?? litMatch[3] ?? "";
+      if (
+        inner &&
+        !redactedTokens.has(inner) &&
+        isLikelySecret("", [inner, unescapeDoubleQuoted(inner)])
+      ) {
+        return true;
+      }
+    }
+    for (const token of trimmedText.split(/[\s,[\]{}();"']+/).filter(Boolean)) {
+      const cleaned = token.replace(/^[-`#/*]+|[`*/]+$/g, "");
+      if (
+        cleaned &&
+        !redactedTokens.has(cleaned) &&
+        isLikelySecret("", [cleaned, unescapeDoubleQuoted(cleaned)])
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const lineHasSecretPair = (rawLine: string): boolean => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return false;
+
+    const tomlHeaderMatch = trimmed.match(
+      /^\[\[?[ \t]*(.+?)[ \t]*\]\]?(?:[ \t]*#.*)?$/,
+    );
+    if (tomlHeaderMatch) {
+      for (const segMatch of tomlHeaderMatch[1].matchAll(
+        /"((?:\\.|[^"])*)"|'((?:\\.|[^'])*)'|([^.\s]+)/g,
+      )) {
+        const seg = (segMatch[1] ?? segMatch[2] ?? segMatch[3] ?? "").trim();
+        const normalizedSeg = normalizeDiskKeyForSecretCheck(seg);
+        if (normalizedSeg && isLikelySecret(normalizedSeg, [])) {
+          return true;
+        }
+      }
+    }
+
+    const yamlSpacedMatch = rawLine.match(
+      /^[ \t]*(?:-[ \t]+)*([^"'{[\s/][^:\r\n]*?)[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/,
+    );
+    if (yamlSpacedMatch) {
+      const yamlKey = yamlSpacedMatch[1].trim();
+      const rawYamlVal = (yamlSpacedMatch[2] ?? "").trim();
+      const unquotedYamlVal = unquoteDiskLiteral(rawYamlVal);
+      if (
+        !(
+          rawYamlVal !== "" &&
+          (rawYamlVal === '""' ||
+            rawYamlVal === "''" ||
+            rawYamlVal === "``" ||
+            redactedTokens.has(unquotedYamlVal))
+        )
+      ) {
+        const normalizedYamlKey = normalizeDiskKeyForSecretCheck(yamlKey);
+        if (
+          (unquotedYamlVal && isLikelySecret("", [unquotedYamlVal])) ||
+          isLikelySecret(
+            normalizedYamlKey,
+            unquotedYamlVal ? [unquotedYamlVal] : [],
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+
+    for (const kvMatch of rawLine.matchAll(keyValuePairPattern)) {
+      const key = kvMatch[1] ?? kvMatch[2] ?? kvMatch[3] ?? "";
+      const rawVal = (kvMatch[4] ?? "")
+        .trim()
+        .replace(/[,;]+$/, "")
+        .trim();
+      const unquotedVal = unquoteDiskLiteral(rawVal);
+      if (
+        rawVal !== "" &&
+        (rawVal === '""' ||
+          rawVal === "''" ||
+          rawVal === "``" ||
+          redactedTokens.has(unquotedVal))
+      ) {
+        continue;
+      }
+      const normalizedKey = normalizeDiskKeyForSecretCheck(key);
+      if (
+        (unquotedVal &&
+          isLikelySecret("", [
+            unquotedVal,
+            unescapeDoubleQuoted(unquotedVal),
+          ])) ||
+        isLikelySecret(normalizedKey, unquotedVal ? [unquotedVal] : [])
+      ) {
+        return true;
+      }
+    }
+
+    const tomlDottedMatch = rawLine.match(
+      /^[ \t]*((?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[A-Za-z0-9_-]+)(?:[ \t]*\.[ \t]*(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[A-Za-z0-9_-]+))+)[ \t]*=[ \t]*(.*)$/,
+    );
+    if (tomlDottedMatch) {
+      const rawKeyPath = tomlDottedMatch[1];
+      const rawTomlVal = tomlDottedMatch[2]
+        .trim()
+        .replace(/[,;]+$/, "")
+        .trim();
+      const unquotedTomlVal = unquoteDiskLiteral(rawTomlVal);
+      if (
+        !(
+          rawTomlVal !== "" &&
+          (rawTomlVal === '""' ||
+            rawTomlVal === "''" ||
+            rawTomlVal === "``" ||
+            redactedTokens.has(unquotedTomlVal))
+        )
+      ) {
+        if (
+          unquotedTomlVal &&
+          isLikelySecret("", [
+            unquotedTomlVal,
+            unescapeDoubleQuoted(unquotedTomlVal),
+          ])
+        ) {
+          return true;
+        }
+        for (const segMatch of rawKeyPath.matchAll(
+          /"((?:\\.|[^"])*)"|'((?:\\.|[^'])*)'|([A-Za-z0-9_-]+)/g,
+        )) {
+          const seg = (segMatch[1] ?? segMatch[2] ?? segMatch[3] ?? "").trim();
+          const normalizedSeg = normalizeDiskKeyForSecretCheck(seg);
+          if (
+            normalizedSeg &&
+            isLikelySecret(
+              normalizedSeg,
+              unquotedTomlVal ? [unquotedTomlVal] : [],
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  };
+
+  for (const rawInputLine of normalizedDisk.split(/\r?\n/)) {
+    if (renderedLines.has(rawInputLine.trim())) {
+      continue;
+    }
+    if (containsSecretValue(rawInputLine)) {
+      return true;
+    }
+    if (lineHasSecretPair(rawInputLine)) {
+      return true;
+    }
+    const strippedLine = rawInputLine
+      .replace(/\/\*.*?\*\//g, "")
+      .replace(/^[^"'`]*?\*\//, "")
+      .replace(/^[ \t]*(?:#|\/\/|\*+)+[ \t]*/, "");
+    if (
+      strippedLine &&
+      strippedLine !== rawInputLine &&
+      lineHasSecretPair(strippedLine)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 async function diffEnvironmentAgainstDisk(
@@ -742,17 +1162,32 @@ async function diffEnvironmentAgainstDisk(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
 
-    if (artifact.hasSecrets && rawDiskContent !== undefined) {
+    if (rawDiskContent !== undefined) {
       if (artifact.format === "env") {
         const secretVarNames = new Set(
           (artifact.variables ?? [])
             .filter((variable) => variable.secret)
             .map((variable) => variable.name),
         );
-        rawDiskContent = redactEnvDiskSecrets(rawDiskContent, secretVarNames);
-      } else {
+        const knownPublicVarNames = new Set(
+          (artifact.variables ?? [])
+            .filter((variable) => !variable.secret)
+            .map((variable) => variable.name),
+        );
+        rawDiskContent = redactEnvDiskSecrets(
+          rawDiskContent,
+          secretVarNames,
+          knownPublicVarNames,
+        );
+      } else if (artifact.hasSecrets) {
         throw new Error(
           `${envName}: cannot diff secret-bearing ${artifact.format} file <${artifact.relPath}> against disk without risking secret exposure`,
+        );
+      } else if (
+        hasLikelyPlaintextSecretsInDiskFile(rawDiskContent, artifact.content)
+      ) {
+        throw new Error(
+          `${envName}: cannot diff ${artifact.format} file <${artifact.relPath}> against disk because disk content contains potential stale or unredacted secrets`,
         );
       }
     }
@@ -835,9 +1270,10 @@ async function diffAllEnvironmentsAgainstDisk(
 function readDotPathValue(
   root: unknown,
   dotPath: string,
-): { found: boolean; value: unknown } {
-  if (!dotPath) return { found: false, value: undefined };
+): { found: boolean; value: unknown; schemaPath: string } {
+  if (!dotPath) return { found: false, value: undefined, schemaPath: "" };
   const segments = dotPath.split(".");
+  const schemaSegments: string[] = [];
   let current: unknown = root;
   for (const segment of segments) {
     if (
@@ -846,11 +1282,18 @@ function readDotPathValue(
       typeof current !== "object" ||
       !Object.hasOwn(current, segment)
     ) {
-      return { found: false, value: undefined };
+      return { found: false, value: undefined, schemaPath: "" };
+    }
+    if (!(Array.isArray(current) && /^\d+$/.test(segment))) {
+      schemaSegments.push(segment);
     }
     current = (current as Record<string, unknown>)[segment];
   }
-  return { found: true, value: current };
+  return {
+    found: true,
+    value: current,
+    schemaPath: schemaSegments.join("."),
+  };
 }
 
 function formatSafeExplainValue(value: unknown): string {
@@ -976,7 +1419,10 @@ async function explainEnvironmentKey(
     schemaPath?: string;
   }> = [];
 
-  const descriptions = getSchemaDescriptions(loaded.config.env.$schema);
+  const { descriptions } = resolveSchemaSecretMetadata(
+    loaded.config.env.$schema,
+    loaded.config.env,
+  );
   const cleanQuery = query.replace(/^\.+/, "");
   const leafDotPaths = collectLeafDotPaths(loaded.config.env);
   const projectFilter =
@@ -1046,15 +1492,17 @@ async function explainEnvironmentKey(
     }
   }
 
-  const schemaMeta = Object.hasOwn(descriptions, cleanQuery)
-    ? descriptions[cleanQuery]
-    : undefined;
   const dotLookup = readDotPathValue(loaded.config.env, cleanQuery);
+  const normalizedQuery =
+    dotLookup.found && dotLookup.schemaPath ? dotLookup.schemaPath : cleanQuery;
+  const schemaMeta = Object.hasOwn(descriptions, normalizedQuery)
+    ? descriptions[normalizedQuery]
+    : undefined;
 
   let isSecretPath = Boolean(schemaMeta?.secret);
   let inheritedSourceEnv = schemaMeta?.sourceEnv;
-  if (!isSecretPath && cleanQuery) {
-    const parts = cleanQuery.split(".");
+  if (!isSecretPath && normalizedQuery) {
+    const parts = normalizedQuery.split(".");
     for (let i = parts.length; i >= 1; i--) {
       const candidate = parts.slice(0, i).join(".");
       const candidateMeta = Object.hasOwn(descriptions, candidate)
@@ -1068,11 +1516,12 @@ async function explainEnvironmentKey(
     }
   }
   const hasSecretDescendant =
-    cleanQuery.length > 0 &&
+    normalizedQuery.length > 0 &&
     Object.entries(descriptions).some(
       ([descPath, meta]) =>
         meta.secret &&
-        (descPath === cleanQuery || descPath.startsWith(`${cleanQuery}.`)),
+        (descPath === normalizedQuery ||
+          descPath.startsWith(`${normalizedQuery}.`)),
     );
 
   const schemaMatched = Boolean(schemaMeta) || dotLookup.found;
@@ -1093,7 +1542,10 @@ async function explainEnvironmentKey(
         return (
           cleanQuery === cleanKey ||
           cleanQuery.startsWith(`${cleanKey}.`) ||
-          cleanKey.startsWith(`${cleanQuery}.`)
+          cleanKey.startsWith(`${cleanQuery}.`) ||
+          normalizedQuery === cleanKey ||
+          normalizedQuery.startsWith(`${cleanKey}.`) ||
+          cleanKey.startsWith(`${normalizedQuery}.`)
         );
       });
       if (!keyMatches) continue;
@@ -1255,17 +1707,401 @@ function escapeMarkdownCell(value: string): string {
     .replace(/\r?\n/g, " ");
 }
 
+type JsonSchemaDefInfo = {
+  paths: Set<string>;
+  inSecret: boolean;
+  relSecretSubpaths: Set<string>;
+  indexDepths: Set<number>;
+};
+
+function collectJsonSchemaDefRefs(
+  rawSchema: Record<string, unknown>,
+  descriptions: Readonly<
+    Record<string, { description: string; secret: boolean; sourceEnv?: string }>
+  >,
+  indexSecretRules: readonly SchemaIndexSecretRule[],
+): Map<string, JsonSchemaDefInfo> {
+  const defInfos = new Map<string, JsonSchemaDefInfo>();
+  const defsSources: Array<Record<string, unknown>> = [];
+  if (
+    rawSchema.$defs &&
+    typeof rawSchema.$defs === "object" &&
+    !Array.isArray(rawSchema.$defs)
+  ) {
+    defsSources.push(rawSchema.$defs as Record<string, unknown>);
+  }
+  if (
+    rawSchema.definitions &&
+    typeof rawSchema.definitions === "object" &&
+    !Array.isArray(rawSchema.definitions)
+  ) {
+    defsSources.push(rawSchema.definitions as Record<string, unknown>);
+  }
+
+  // Bound explored $defs paths to prefixes that can match known descriptions or index rules
+  // so cyclic ArkType $ref schemas converge instead of expanding paths infinitely.
+  const relevantPrefixes = new Set<string>([""]);
+  const addPrefixes = (dotPath: string): void => {
+    if (!dotPath) return;
+    const parts = dotPath.split(".");
+    for (let i = 1; i <= parts.length; i++) {
+      relevantPrefixes.add(parts.slice(0, i).join("."));
+    }
+  };
+  for (const key of Object.keys(descriptions)) {
+    addPrefixes(key);
+  }
+  const maxDepthByPath = new Map<string, number>();
+  for (const rule of indexSecretRules) {
+    addPrefixes(rule.parentPath);
+    const depth = rule.indexNesting ?? 0;
+    const prev = maxDepthByPath.get(rule.parentPath) ?? -1;
+    if (depth > prev) maxDepthByPath.set(rule.parentPath, depth);
+  }
+
+  const visited = new Set<string>();
+  let changed = false;
+
+  const isPathSecret = (p: string): boolean => {
+    if (!p) return false;
+    if (Object.hasOwn(descriptions, p) && descriptions[p].secret) return true;
+    const parts = p.split(".");
+    for (let i = parts.length - 1; i >= 1; i--) {
+      const parent = parts.slice(0, i).join(".");
+      if (Object.hasOwn(descriptions, parent) && descriptions[parent].secret) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const visit = (
+    node: unknown,
+    currentPath: string,
+    inSecret: boolean,
+    relSecretSubpaths: readonly string[] = [],
+    localIndexDepth = 0,
+    seen = new WeakSet<object>(),
+  ): void => {
+    if (!node || typeof node !== "object") return;
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        visit(
+          item,
+          currentPath,
+          inSecret,
+          relSecretSubpaths,
+          localIndexDepth,
+          seen,
+        );
+      }
+      return;
+    }
+    const record = node as Record<string, unknown>;
+    const nodeInSecret =
+      inSecret || isPathSecret(currentPath) || relSecretSubpaths.includes("");
+
+    if (typeof record.$ref === "string") {
+      const refMatch = record.$ref.match(/^#\/(?:\$defs|definitions)\/(.+)$/);
+      if (refMatch) {
+        const defKey = refMatch[1];
+        let info = defInfos.get(defKey);
+        if (!info) {
+          info = {
+            paths: new Set(),
+            inSecret: false,
+            relSecretSubpaths: new Set(),
+            indexDepths: new Set(),
+          };
+          defInfos.set(defKey, info);
+          changed = true;
+        }
+        if (
+          currentPath &&
+          relevantPrefixes.has(currentPath) &&
+          !info.paths.has(currentPath)
+        ) {
+          info.paths.add(currentPath);
+          changed = true;
+        }
+        const maxAllowedDepth = maxDepthByPath.get(currentPath) ?? 0;
+        if (
+          localIndexDepth <= maxAllowedDepth &&
+          !info.indexDepths.has(localIndexDepth)
+        ) {
+          info.indexDepths.add(localIndexDepth);
+          changed = true;
+        }
+        if (nodeInSecret && !info.inSecret) {
+          info.inSecret = true;
+          changed = true;
+        }
+        for (const sub of relSecretSubpaths) {
+          if (sub !== "" && !info.relSecretSubpaths.has(sub)) {
+            info.relSecretSubpaths.add(sub);
+            changed = true;
+          }
+        }
+      }
+    }
+
+    if (
+      record.properties &&
+      typeof record.properties === "object" &&
+      !Array.isArray(record.properties)
+    ) {
+      for (const [propKey, propSchema] of Object.entries(
+        record.properties as Record<string, unknown>,
+      )) {
+        const nextPath = currentPath ? `${currentPath}.${propKey}` : propKey;
+        const nextRelSubpaths = relSecretSubpaths
+          .filter((sub) => sub === propKey || sub.startsWith(`${propKey}.`))
+          .map((sub) => (sub === propKey ? "" : sub.slice(propKey.length + 1)));
+        visit(propSchema, nextPath, nodeInSecret, nextRelSubpaths, 0, seen);
+      }
+    }
+    if (
+      record.patternProperties &&
+      typeof record.patternProperties === "object" &&
+      !Array.isArray(record.patternProperties)
+    ) {
+      for (const [subKey, subSchema] of Object.entries(
+        record.patternProperties as Record<string, unknown>,
+      )) {
+        const matchingRules = indexSecretRules.filter(
+          (rule) =>
+            rule.parentPath === currentPath &&
+            rule.secret &&
+            (rule.indexNesting ?? 0) === localIndexDepth &&
+            (rule.rawPattern === subKey ||
+              (rule.rawPattern === undefined && subKey === "")),
+        );
+        const patternIsSecret =
+          nodeInSecret ||
+          matchingRules.some((rule) => rule.nestedSecretSubpaths.length === 0);
+        const nextRelSubpaths = Array.from(
+          new Set([
+            ...relSecretSubpaths,
+            ...matchingRules.flatMap((rule) => rule.nestedSecretSubpaths),
+          ]),
+        );
+        visit(
+          subSchema,
+          currentPath,
+          patternIsSecret,
+          nextRelSubpaths,
+          localIndexDepth + 1,
+          seen,
+        );
+      }
+    }
+    for (const [key, value] of Object.entries(record)) {
+      if (
+        key === "properties" ||
+        key === "patternProperties" ||
+        key === "$defs" ||
+        key === "definitions"
+      ) {
+        continue;
+      }
+      const matchingAdditionalRules =
+        key === "additionalProperties"
+          ? indexSecretRules.filter(
+              (rule) =>
+                rule.parentPath === currentPath &&
+                rule.secret &&
+                (rule.indexNesting ?? 0) === localIndexDepth &&
+                rule.rawPattern === undefined,
+            )
+          : [];
+      const subSecret =
+        nodeInSecret ||
+        matchingAdditionalRules.some(
+          (rule) => rule.nestedSecretSubpaths.length === 0,
+        );
+      const nextRelSubpaths =
+        key === "additionalProperties"
+          ? Array.from(
+              new Set([
+                ...relSecretSubpaths,
+                ...matchingAdditionalRules.flatMap(
+                  (rule) => rule.nestedSecretSubpaths,
+                ),
+              ]),
+            )
+          : relSecretSubpaths;
+      const nextIndexDepth =
+        key === "additionalProperties" ? localIndexDepth + 1 : localIndexDepth;
+      visit(
+        value,
+        currentPath,
+        subSecret,
+        nextRelSubpaths,
+        nextIndexDepth,
+        seen,
+      );
+    }
+  };
+
+  visit(rawSchema, "", false);
+  do {
+    changed = false;
+    for (const defsObj of defsSources) {
+      for (const [defKey, defSchema] of Object.entries(defsObj)) {
+        const info = defInfos.get(defKey);
+        if (!info) continue;
+        const pathsToVisit =
+          info.paths.size > 0 ? Array.from(info.paths) : [""];
+        const depthsToVisit =
+          info.indexDepths.size > 0
+            ? Array.from(info.indexDepths).sort((a, b) => a - b)
+            : [0];
+        const relList = Array.from(info.relSecretSubpaths).sort();
+        const relKey = relList.join("\0");
+        for (const p of pathsToVisit) {
+          for (const depth of depthsToVisit) {
+            const visitKey = `${defKey}\0${p}\0${depth}\0${info.inSecret ? "1" : "0"}\0${relKey}`;
+            if (visited.has(visitKey)) continue;
+            visited.add(visitKey);
+            visit(defSchema, p, info.inSecret, relList, depth);
+          }
+        }
+      }
+    }
+  } while (changed);
+
+  return defInfos;
+}
+
+function collectDirectDefRefs(
+  node: unknown,
+  out = new Set<string>(),
+  seen = new WeakSet<object>(),
+): Set<string> {
+  if (!node || typeof node !== "object") return out;
+  if (seen.has(node)) return out;
+  seen.add(node);
+  if (Array.isArray(node)) {
+    for (const item of node) collectDirectDefRefs(item, out, seen);
+    return out;
+  }
+  const record = node as Record<string, unknown>;
+  if (typeof record.$ref === "string") {
+    const match = record.$ref.match(/^#\/(?:\$defs|definitions)\/(.+)$/);
+    if (match) out.add(match[1]);
+  }
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "$defs" || key === "definitions") continue;
+    collectDirectDefRefs(value, out, seen);
+  }
+  return out;
+}
+
+function computeSecretDefKeys(
+  rawSchema: Record<string, unknown>,
+  defInfos: ReadonlyMap<string, JsonSchemaDefInfo>,
+  descriptions: Readonly<
+    Record<string, { description: string; secret: boolean; sourceEnv?: string }>
+  >,
+  indexSecretRules: readonly SchemaIndexSecretRule[],
+): Set<string> {
+  const secretDefs = new Set<string>();
+  const defNodes = new Map<string, unknown[]>();
+  for (const containerKey of ["$defs", "definitions"] as const) {
+    const container = rawSchema[containerKey];
+    if (
+      container &&
+      typeof container === "object" &&
+      !Array.isArray(container)
+    ) {
+      for (const [defKey, defSchema] of Object.entries(
+        container as Record<string, unknown>,
+      )) {
+        const list = defNodes.get(defKey) ?? [];
+        list.push(defSchema);
+        defNodes.set(defKey, list);
+      }
+    }
+  }
+
+  const descEntries = Object.entries(descriptions).filter(
+    ([, meta]) => meta.secret,
+  );
+
+  for (const defKey of defNodes.keys()) {
+    const info = defInfos.get(defKey);
+    if (info?.inSecret || (info && info.relSecretSubpaths.size > 0)) {
+      secretDefs.add(defKey);
+      continue;
+    }
+    const candidatePaths =
+      info && info.paths.size > 0 ? Array.from(info.paths) : [""];
+    const hasDescendantSecret = candidatePaths.some(
+      (cp) =>
+        descEntries.some(
+          ([descPath]) =>
+            cp === "" || descPath === cp || descPath.startsWith(`${cp}.`),
+        ) ||
+        indexSecretRules.some(
+          (rule) =>
+            rule.secret &&
+            (cp === "" ||
+              rule.parentPath === cp ||
+              rule.parentPath.startsWith(`${cp}.`)),
+        ),
+    );
+    if (hasDescendantSecret) {
+      secretDefs.add(defKey);
+    }
+  }
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [defKey, schemas] of defNodes.entries()) {
+      if (secretDefs.has(defKey)) continue;
+      for (const defSchema of schemas) {
+        const refs = collectDirectDefRefs(defSchema);
+        if (Array.from(refs).some((target) => secretDefs.has(target))) {
+          secretDefs.add(defKey);
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  return secretDefs;
+}
+
 function sanitizeJsonSchemaNode(
   node: unknown,
   descriptions: Readonly<
     Record<string, { description: string; secret: boolean; sourceEnv?: string }>
   >,
-  currentPath: string,
+  currentPaths: readonly string[],
   inSecret: boolean,
+  defInfos: ReadonlyMap<string, JsonSchemaDefInfo> = new Map(),
+  indexSecretRules: readonly SchemaIndexSecretRule[] = [],
+  relSecretSubpaths: readonly string[] = [],
+  secretDefKeys: ReadonlySet<string> = new Set(),
+  currentIndexDepths: readonly number[] = [0],
 ): unknown {
   if (Array.isArray(node)) {
     return node.map((item) =>
-      sanitizeJsonSchemaNode(item, descriptions, currentPath, inSecret),
+      sanitizeJsonSchemaNode(
+        item,
+        descriptions,
+        currentPaths,
+        inSecret,
+        defInfos,
+        indexSecretRules,
+        relSecretSubpaths,
+        secretDefKeys,
+        currentIndexDepths,
+      ),
     );
   }
   if (!node || typeof node !== "object") {
@@ -1273,13 +2109,55 @@ function sanitizeJsonSchemaNode(
   }
 
   const record = node as Record<string, unknown>;
-  const meta = currentPath ? descriptions[currentPath] : undefined;
+  let matchedMeta:
+    | { description: string; secret: boolean; sourceEnv?: string }
+    | undefined;
+  for (const p of currentPaths) {
+    if (p && Object.hasOwn(descriptions, p)) {
+      const candidate = descriptions[p];
+      if (!matchedMeta || candidate.secret) {
+        matchedMeta = candidate;
+      }
+    }
+  }
+
+  const referencedSecretDef = Array.from(collectDirectDefRefs(record)).some(
+    (target) => secretDefKeys.has(target),
+  );
   const isSecret =
-    inSecret || meta?.secret === true || isMissingSecret(record.default);
+    inSecret ||
+    matchedMeta?.secret === true ||
+    relSecretSubpaths.includes("") ||
+    isMissingSecret(record.default);
+  const hasSecretDescendant =
+    !isSecret &&
+    (referencedSecretDef ||
+      relSecretSubpaths.length > 0 ||
+      currentPaths.some(
+        (cp) =>
+          Object.entries(descriptions).some(
+            ([descPath, descMeta]) =>
+              descMeta.secret &&
+              (cp === "" || descPath === cp || descPath.startsWith(`${cp}.`)),
+          ) ||
+          indexSecretRules.some(
+            (rule) =>
+              rule.secret &&
+              (cp === "" ||
+                rule.parentPath === cp ||
+                rule.parentPath.startsWith(`${cp}.`)),
+          ),
+      ));
   const out: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(record)) {
-    if ((key === "default" || key === "examples") && isSecret) {
+    if (
+      (key === "default" ||
+        key === "examples" ||
+        key === "const" ||
+        key === "enum") &&
+      (isSecret || hasSecretDescendant)
+    ) {
       continue;
     }
     if (
@@ -1292,11 +2170,23 @@ function sanitizeJsonSchemaNode(
       for (const [defKey, defSchema] of Object.entries(
         value as Record<string, unknown>,
       )) {
+        const info = defInfos.get(defKey);
+        const nextPaths =
+          info && info.paths.size > 0 ? Array.from(info.paths) : [""];
+        const nextDepths =
+          info && info.indexDepths.size > 0
+            ? Array.from(info.indexDepths).sort((a, b) => a - b)
+            : [0];
         nextDefs[defKey] = sanitizeJsonSchemaNode(
           defSchema,
           descriptions,
-          "",
-          isSecret,
+          nextPaths,
+          isSecret || Boolean(info?.inSecret),
+          defInfos,
+          indexSecretRules,
+          Array.from(info?.relSecretSubpaths ?? []),
+          secretDefKeys,
+          nextDepths,
         );
       }
       out[key] = nextDefs;
@@ -1312,15 +2202,74 @@ function sanitizeJsonSchemaNode(
       for (const [propKey, propSchema] of Object.entries(
         value as Record<string, unknown>,
       )) {
-        const nextPath = currentPath ? `${currentPath}.${propKey}` : propKey;
+        const nextPaths = currentPaths.map((cp) =>
+          cp ? `${cp}.${propKey}` : propKey,
+        );
+        const nextRelSubpaths = relSecretSubpaths
+          .filter((sub) => sub === propKey || sub.startsWith(`${propKey}.`))
+          .map((sub) => (sub === propKey ? "" : sub.slice(propKey.length + 1)));
         nextProps[propKey] = sanitizeJsonSchemaNode(
           propSchema,
           descriptions,
-          nextPath,
+          nextPaths,
           isSecret,
+          defInfos,
+          indexSecretRules,
+          nextRelSubpaths,
+          secretDefKeys,
+          [0],
         );
       }
       out.properties = nextProps;
+      continue;
+    }
+    if (
+      (key === "patternProperties" || key === "dependentSchemas") &&
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value)
+    ) {
+      const nextDict: Record<string, unknown> = {};
+      for (const [subKey, subSchema] of Object.entries(
+        value as Record<string, unknown>,
+      )) {
+        const matchingRules =
+          key === "patternProperties"
+            ? indexSecretRules.filter(
+                (rule) =>
+                  rule.secret &&
+                  currentPaths.includes(rule.parentPath) &&
+                  currentIndexDepths.includes(rule.indexNesting ?? 0) &&
+                  (rule.rawPattern === subKey ||
+                    (rule.rawPattern === undefined && subKey === "")),
+              )
+            : [];
+        const patternIsSecret =
+          isSecret ||
+          matchingRules.some((rule) => rule.nestedSecretSubpaths.length === 0);
+        const nextRelSubpaths = Array.from(
+          new Set([
+            ...relSecretSubpaths,
+            ...matchingRules.flatMap((rule) => rule.nestedSecretSubpaths),
+          ]),
+        );
+        const nextDepths =
+          key === "patternProperties"
+            ? currentIndexDepths.map((d) => d + 1)
+            : currentIndexDepths;
+        nextDict[subKey] = sanitizeJsonSchemaNode(
+          subSchema,
+          descriptions,
+          currentPaths,
+          patternIsSecret,
+          defInfos,
+          indexSecretRules,
+          nextRelSubpaths,
+          secretDefKeys,
+          nextDepths,
+        );
+      }
+      out[key] = nextDict;
       continue;
     }
     if (
@@ -1329,13 +2278,53 @@ function sanitizeJsonSchemaNode(
       key === "anyOf" ||
       key === "oneOf" ||
       key === "allOf" ||
-      key === "prefixItems"
+      key === "prefixItems" ||
+      key === "not" ||
+      key === "if" ||
+      key === "then" ||
+      key === "else" ||
+      key === "contains" ||
+      key === "propertyNames" ||
+      key === "unevaluatedProperties" ||
+      key === "unevaluatedItems"
     ) {
+      const matchingAdditionalRules =
+        key === "additionalProperties"
+          ? indexSecretRules.filter(
+              (rule) =>
+                rule.secret &&
+                rule.rawPattern === undefined &&
+                currentPaths.includes(rule.parentPath) &&
+                currentIndexDepths.includes(rule.indexNesting ?? 0),
+            )
+          : [];
+      const subIsSecret =
+        isSecret ||
+        matchingAdditionalRules.some(
+          (rule) => rule.nestedSecretSubpaths.length === 0,
+        );
+      const nextRelSubpaths = Array.from(
+        new Set([
+          ...relSecretSubpaths,
+          ...matchingAdditionalRules.flatMap(
+            (rule) => rule.nestedSecretSubpaths,
+          ),
+        ]),
+      );
+      const nextDepths =
+        key === "additionalProperties"
+          ? currentIndexDepths.map((d) => d + 1)
+          : currentIndexDepths;
       out[key] = sanitizeJsonSchemaNode(
         value,
         descriptions,
-        currentPath,
-        isSecret,
+        currentPaths,
+        subIsSecret,
+        defInfos,
+        indexSecretRules,
+        nextRelSubpaths,
+        secretDefKeys,
+        nextDepths,
       );
       continue;
     }
@@ -1344,8 +2333,8 @@ function sanitizeJsonSchemaNode(
 
   if (isSecret) {
     out.writeOnly = true;
-    if (meta?.sourceEnv) {
-      out["x-source-env"] = meta.sourceEnv;
+    if (matchedMeta?.sourceEnv) {
+      out["x-source-env"] = matchedMeta.sourceEnv;
     }
   }
 
@@ -1364,14 +2353,32 @@ async function printEnvironmentDocs(
       throw new Error(`${envName}: schema does not support JSON Schema export`);
     }
     const descriptions = getSchemaDescriptions(loaded.config.env.$schema);
+    const indexSecretRules = getSchemaIndexSecretRules(
+      loaded.config.env.$schema,
+    );
     const rawSchema = loaded.config.env.$schema.toJsonSchema({
       fallback: (ctx) => ctx.base,
     });
+    const defInfos = collectJsonSchemaDefRefs(
+      rawSchema,
+      descriptions,
+      indexSecretRules,
+    );
+    const secretDefKeys = computeSecretDefKeys(
+      rawSchema,
+      defInfos,
+      descriptions,
+      indexSecretRules,
+    );
     const sanitized = sanitizeJsonSchemaNode(
       rawSchema,
       descriptions,
-      "",
+      [""],
       false,
+      defInfos,
+      indexSecretRules,
+      [],
+      secretDefKeys,
     );
     console.log(JSON.stringify(sanitized, null, 2));
     return;
@@ -1410,16 +2417,24 @@ async function printEnvironmentDocs(
           }
         }
         if (variable.secret) {
+          const safeSourceEnv = variable.sourceEnv
+            ? escapeCommentControlCharacters(
+                variable.sourceEnv.replace(/\r\n|[\n\r\u2028\u2029]/g, " "),
+              )
+            : undefined;
           lines.push(
-            variable.sourceEnv
-              ? `# Secret (source: ${variable.sourceEnv})`
-              : "# Secret",
+            safeSourceEnv ? `# Secret (source: ${safeSourceEnv})` : "# Secret",
           );
           lines.push(`${variable.name}=`);
         } else {
-          const formattedValue = /[\r\n\s#$"'`\\]/.test(variable.value)
-            ? quoteEnvString(variable.value)
-            : variable.value;
+          const hasControlChars = Array.from(variable.value).some((ch) => {
+            const code = ch.charCodeAt(0);
+            return code <= 0x1f || code === 0x7f;
+          });
+          const formattedValue =
+            hasControlChars || /[\r\n\s#$"'`\\]/.test(variable.value)
+              ? quoteEnvString(variable.value)
+              : variable.value;
           lines.push(`${variable.name}=${formattedValue}`);
         }
       }
@@ -1617,9 +2632,57 @@ async function printEnvironmentSecrets(
     }
   }
 
-  const descriptions = getSchemaDescriptions(loaded.config.env.$schema);
+  const { descriptions, secretPaths } = resolveSchemaSecretMetadata(
+    loaded.config.env.$schema,
+    loaded.config.env,
+  );
   const projectFilter =
     projects && projects.length > 0 ? new Set(projects) : null;
+  const walkActiveSecrets = (
+    value: unknown,
+    curSegments: readonly string[],
+    project: string,
+    seen = new Set<object>(),
+  ): void => {
+    const curPath = curSegments.join(".");
+    const isExactSecretPath =
+      curPath.length > 0 && secretPaths.some((entry) => entry.path === curPath);
+    if (isMissingSecret(value) || isExactSecretPath) {
+      const meta = Object.hasOwn(descriptions, curPath)
+        ? descriptions[curPath]
+        : undefined;
+      const missingEnv = isMissingSecret(value)
+        ? getMissingSecretEnvName(value)
+        : undefined;
+      recordSecret(
+        curPath,
+        project,
+        meta?.sourceEnv ?? missingEnv,
+        meta?.description || undefined,
+      );
+      return;
+    }
+    if (!value || typeof value !== "object" || value instanceof Date) {
+      return;
+    }
+    if (seen.has(value)) return;
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          walkActiveSecrets(item, curSegments, project, seen);
+        }
+        return;
+      }
+      for (const [entryKey, childVal] of Object.entries(value)) {
+        if (entryKey === "$schema") continue;
+        walkActiveSecrets(childVal, [...curSegments, entryKey], project, seen);
+      }
+    } finally {
+      seen.delete(value);
+    }
+  };
+
   for (const exportEntry of loaded.config.paths) {
     const project = exportEntry.project ?? "default";
     if (projectFilter && !projectFilter.has(project)) continue;
@@ -1629,21 +2692,17 @@ async function printEnvironmentSecrets(
 
     for (const rawKey of exportEntry.keys) {
       const cleanKey = rawKey.replace(/^\.+/, "");
-      for (const [descPath, meta] of Object.entries(descriptions)) {
-        if (!meta.secret) continue;
-        if (
-          descPath === cleanKey ||
-          descPath.startsWith(`${cleanKey}.`) ||
-          cleanKey.startsWith(`${descPath}.`)
-        ) {
-          recordSecret(
-            descPath,
-            project,
-            meta.sourceEnv,
-            meta.description || undefined,
-          );
-        }
+      const baseSegments = cleanKey ? cleanKey.split(".") : [];
+      let selectedValue: unknown;
+      try {
+        selectedValue =
+          baseSegments.length === 0
+            ? loaded.config.env
+            : getValueFromPath(loaded.config.env, [...baseSegments]);
+      } catch {
+        continue;
       }
+      walkActiveSecrets(selectedValue, baseSegments, project);
     }
   }
 
@@ -1667,11 +2726,13 @@ async function printEnvironmentSecrets(
   }
 
   const missing: string[] = [];
+  const checkedSourceEnvs = new Set<string>();
   for (const entry of sorted) {
     if (!entry.sourceEnv) {
       console.log(`- ${entry.key} (inline secret without sourceEnv)`);
       continue;
     }
+    checkedSourceEnvs.add(entry.sourceEnv);
     const val = getSecretValue(entry.sourceEnv);
     if (val !== undefined && val !== "") {
       console.log(`✓ ${entry.sourceEnv}`);
@@ -1679,6 +2740,43 @@ async function printEnvironmentSecrets(
       console.log(`✗ ${entry.sourceEnv} (missing)`);
       missing.push(entry.sourceEnv);
     }
+  }
+
+  const missingMarkerNames = new Set<string>();
+  const collectMissingMarkers = (
+    node: unknown,
+    seen = new Set<object>(),
+  ): void => {
+    if (isMissingSecret(node)) {
+      const envName = getMissingSecretEnvName(node);
+      if (envName) missingMarkerNames.add(envName);
+      return;
+    }
+    if (!node || typeof node !== "object" || node instanceof Date) return;
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) collectMissingMarkers(item, seen);
+      return;
+    }
+    for (const child of Object.values(node)) {
+      collectMissingMarkers(child, seen);
+    }
+  };
+  for (const exportEntry of loaded.config.paths) {
+    const project = exportEntry.project ?? "default";
+    if (projectFilter && !projectFilter.has(project)) continue;
+    for (const rawKey of exportEntry.keys) {
+      const segments = rawKey.split(".").filter(Boolean);
+      try {
+        collectMissingMarkers(getValueFromPath(loaded.config.env, segments));
+      } catch {}
+    }
+  }
+  for (const markerName of Array.from(missingMarkerNames).sort()) {
+    if (checkedSourceEnvs.has(markerName)) continue;
+    console.log(`✗ ${markerName} (missing)`);
+    missing.push(markerName);
   }
 
   if (missing.length > 0) {
@@ -1743,16 +2841,9 @@ async function watchAndGenerate(
     }
     childArgs.push(arg);
   }
-  const hasExternalScript = Boolean(
-    INITIAL_SCRIPT_PATH &&
-      (INITIAL_SCRIPT_PATH.endsWith(".ts") ||
-        INITIAL_SCRIPT_PATH.endsWith(".js") ||
-        INITIAL_SCRIPT_PATH.endsWith(".mjs") ||
-        INITIAL_SCRIPT_PATH.endsWith(".cjs")),
-  );
   const cmd = [
     process.execPath,
-    ...(hasExternalScript && INITIAL_SCRIPT_PATH ? [INITIAL_SCRIPT_PATH] : []),
+    ...(INITIAL_SCRIPT_PATH ? [INITIAL_SCRIPT_PATH] : []),
     ...childArgs,
   ];
 
@@ -1796,6 +2887,12 @@ async function watchAndGenerate(
       running = true;
       try {
         await runOnce();
+      } catch (error) {
+        console.error(
+          "Error:",
+          error instanceof Error ? error.message : String(error),
+        );
+        shutdown(1);
       } finally {
         running = false;
         if (rerunQueued && !closed) {
@@ -1818,30 +2915,44 @@ async function watchAndGenerate(
 
     console.log(`Watching ${baseDir} for *.env.ts changes...`);
 
-    const shutdown = () => {
+    const shutdown = (exitCode = 0) => {
       if (closed) return;
       closed = true;
       if (debounceTimer) clearTimeout(debounceTimer);
-      if (activeChild) {
+      watcher.close();
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+      const childToWait = activeChild;
+      if (childToWait) {
         try {
-          activeChild.kill("SIGTERM");
+          childToWait.kill("SIGTERM");
         } catch {
           // Child already exited
         }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        void Promise.race([
+          childToWait.exited.catch(() => undefined),
+          new Promise<void>((done) => {
+            timer = setTimeout(done, 3000);
+          }),
+        ]).finally(() => {
+          if (timer) clearTimeout(timer);
+          resolve(exitCode);
+        });
+        return;
       }
-      watcher.close();
-      process.off("SIGINT", shutdown);
-      process.off("SIGTERM", shutdown);
-      resolve(0);
+      resolve(exitCode);
     };
+
+    const onSignal = () => shutdown(0);
 
     watcher.on("error", (error) => {
       console.error("Watch error:", error.message);
-      shutdown();
+      shutdown(1);
     });
 
-    process.on("SIGINT", shutdown);
-    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
   });
 }
 
@@ -1961,6 +3072,11 @@ async function printProjects(baseDir: string) {
     }
   }
 
+  if (Object.keys(projects).length === 0) {
+    console.log("No environment files found.");
+    return;
+  }
+
   console.log("\nAvailable projects:");
   console.log("------------------");
   for (const [project, projectInfo] of Object.entries(projects).sort(
@@ -1983,7 +3099,7 @@ Usage:
 
 Commands:
   Start & Discover:
-    init [dir]             Initialize example environment files (default: ./env-examples; e.g. envs)
+    init [dir]             Initialize example environment files (default: ./envs; auto-discovered without --cwd)
     import <file | name=file>...
                            Import existing .env files into base.env.ts and <env>.env.ts
     list                   List available projects and environments
@@ -2013,8 +3129,8 @@ Commands:
 
 Options:
   Global:
-    --cwd <path>           Directory containing *.env.ts modules (default: ., auto-detects ./envs)
-    --project <name>       Project name to filter (comma-separated or repeatable)
+    --cwd <path>           Directory containing *.env.ts modules (default: ., auto-detects ./envs except init/import)
+    --project <name>       Project name to filter (comma-separated or repeatable; all except init/list/help/version and docs --format json-schema)
     -v, --version          Print version and exit
     -h, --help             Show this help message (or 'genenvs <command> --help')
 
@@ -2031,9 +3147,9 @@ Options:
   Generate & Diff:
     --dry-run              Preview without writing files (generate, init, import)
     --watch                Watch *.env.ts files and regenerate on changes (generate)
-    --rebase <path>        Output root for generated files or disk diff
+    --rebase <path>        Output root for generated files or disk diff (resolves relative to current dir)
     --flat                 Write/compare files directly under --rebase (requires --rebase)
-    --no-env-comments      Omit generated headers and .env field comments
+    --no-env-comments      Omit generated headers and .env field comments (generate, diff --disk)
     --disk                 Compare rendered files against files on disk (diff)
     --all                  Compare every environment against disk (diff --disk)
 
@@ -2042,7 +3158,7 @@ Options:
     --namespace <name>     Set metadata.namespace on generated resources
     --secret-store <name>  SecretStore/ClusterSecretStore name (external-secret, gitops)
     --secret-store-kind <kind>
-                           ClusterSecretStore (default) or SecretStore
+                           ClusterSecretStore (default) or SecretStore (external-secret, gitops)
     --remote-key-prefix <prefix>
                            Override remoteRef.key prefix (external-secret, gitops)
 
@@ -2052,7 +3168,7 @@ Options:
                            Write detected secrets as 0600 YAML or stdout (-) during import
 
 Examples:
-  genenvs init envs
+  genenvs init
   genenvs import local=.env.local prod=.env.prod --cwd envs
   genenvs check
   genenvs diff local prod
@@ -2074,7 +3190,7 @@ Render and write configured output files (.env, .yaml/.yml, .toml, .js/.ts) for 
 Options:
   --dry-run                Preview rendered files on stdout without writing to disk
   --watch                  Watch *.env.ts files and regenerate on changes (no stdin secrets)
-  --rebase <path>          Write outputs under <path>/.envs instead of --cwd
+  --rebase <path>          Write outputs under <path>/.envs (resolves relative to current dir)
   --flat                   Write directly under --rebase <path> (requires --rebase)
   --no-env-comments        Omit generated headers and .env field comments
   --allow-plaintext-secrets
@@ -2083,7 +3199,7 @@ Options:
   --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
   --secrets-env <path|->   Load secrets from a .env file or stdin (-)
   --project <name>         Filter to project(s) (comma-separated or repeatable)
-  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  --cwd <path>             Directory containing *.env.ts modules (default: ., auto-detects ./envs)
   -h, --help               Show help for generate
 
 Examples:
@@ -2101,7 +3217,7 @@ and serializers without requiring secret values.
 
 Options:
   --project <name>         Filter to project(s) (comma-separated or repeatable)
-  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  --cwd <path>             Directory containing *.env.ts modules (default: ., auto-detects ./envs)
   -h, --help               Show help for check
 
 Examples:
@@ -2121,11 +3237,11 @@ have not drifted from *.env.ts definitions. Exits 0 when identical, 1 when diffe
 Options:
   --disk                   Compare rendered output against previously generated files on disk
   --all                    Check every <env>.env.ts against disk (requires --disk)
-  --rebase <path>          Compare against outputs under <path>/.envs (with --disk)
+  --rebase <path>          Compare against outputs under <path>/.envs (with --disk; resolves relative to current dir)
   --flat                   Compare directly under --rebase <path> (requires --rebase, --disk)
   --no-env-comments        Match outputs generated with --no-env-comments (with --disk)
   --project <name>         Filter to project(s) (comma-separated or repeatable)
-  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  --cwd <path>             Directory containing *.env.ts modules (default: ., auto-detects ./envs)
   -h, --help               Show help for diff
 
 Examples:
@@ -2145,7 +3261,7 @@ Options:
   --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
   --secrets-env <path|->   Load secrets from a .env file or stdin (-)
   --project <name>         Filter to project(s) (comma-separated or repeatable)
-  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  --cwd <path>             Directory containing *.env.ts modules (default: ., auto-detects ./envs)
   -h, --help               Show help for explain
 
 Examples:
@@ -2157,12 +3273,12 @@ Examples:
 Usage:
   genenvs docs <env-name> [options]
 
-Print environment variable documentation as a Markdown table, .env.example template, or JSON Schema.
+Print environment variable documentation as a Markdown table, .env.example template (from .env targets), or JSON Schema.
 
 Options:
   --format <type>          Output format: md (default), env-example, or json-schema
   --project <name>         Filter to project(s) (not allowed with --format json-schema)
-  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  --cwd <path>             Directory containing *.env.ts modules (default: ., auto-detects ./envs)
   -h, --help               Show help for docs
 
 Examples:
@@ -2182,7 +3298,7 @@ Options:
   --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
   --secrets-env <path|->   Load secrets from a .env file or stdin (-)
   --project <name>         Filter to project(s) (comma-separated or repeatable)
-  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  --cwd <path>             Directory containing *.env.ts modules (default: ., auto-detects ./envs)
   -h, --help               Show help for secrets
 
 Examples:
@@ -2204,7 +3320,7 @@ Options:
   --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
   --secrets-env <path|->   Load secrets from a .env file or stdin (-)
   --project <name>         Filter to project(s) (comma-separated or repeatable)
-  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  --cwd <path>             Directory containing *.env.ts modules (default: ., auto-detects ./envs)
   -h, --help               Show help for manifest
 
 Examples:
@@ -2225,14 +3341,14 @@ Options:
   --secret-store-kind <kind>
                            ClusterSecretStore (default) or SecretStore (with external-secret or gitops)
   --remote-key-prefix <prefix>
-                           Override remoteRef.key prefix (default: <env>/<project>)
+                           Override remoteRef.key prefix (default: <env>/<project>; with external-secret or gitops)
   --allow-plaintext-secrets
                            Permit Secret YAML with plaintext stringData (all, secret)
   --secrets-yaml <path|->  Load secrets from a YAML file or stdin (-)
   --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
   --secrets-env <path|->   Load secrets from a .env file or stdin (-)
   --project <name>         Filter to project(s) (comma-separated or repeatable)
-  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  --cwd <path>             Directory containing *.env.ts modules (default: ., auto-detects ./envs)
   -h, --help               Show help for kubernetes
 
 Examples:
@@ -2254,7 +3370,7 @@ Options:
   --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
   --secrets-env <path|->   Load secrets from a .env file or stdin (-)
   --project <name>         Filter to project(s) (comma-separated or repeatable)
-  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  --cwd <path>             Directory containing *.env.ts modules (default: ., auto-detects ./envs)
   -h, --help               Show help for exec
 
 Examples:
@@ -2267,7 +3383,7 @@ Usage:
   genenvs init [dir] [options]
 
 Scaffold a 4-file starter setup (base.env.ts, local.env.ts, prod.env.ts, README.md)
-in <cwd>/<dir> (default: ./env-examples; use "genenvs init envs" to scaffold ./envs).
+in <cwd>/<dir> (default: ./envs, auto-discovered without --cwd).
 Fails safely without overwriting if files already exist.
 
 Options:
@@ -2276,8 +3392,8 @@ Options:
   -h, --help               Show help for init
 
 Examples:
-  genenvs init envs
   genenvs init
+  genenvs init env-examples
   genenvs init --dry-run
   genenvs init --cwd ./packages/api
 `,
@@ -2299,7 +3415,8 @@ Options:
 Examples:
   genenvs import .env.example --cwd envs
   genenvs import local=.env.local prod=.env.prod --cwd envs --project api
-  genenvs import prod=.env.prod --cwd envs --extract-secrets-yaml - | sops -e --input-type yaml --output-type yaml /dev/stdin > envs/secrets.prod.enc.yaml
+  # Requires envs/.sops.yaml (see docs/secrets.md)
+  genenvs import prod=.env.prod --cwd envs --extract-secrets-yaml - | (cd envs && sops -e --filename-override secrets.prod.enc.yaml --input-type yaml --output-type yaml /dev/stdin > secrets.prod.enc.yaml)
 `,
   list: `
 Usage:
@@ -2308,7 +3425,7 @@ Usage:
 List all discovered <env>.env.ts environments grouped by project (skips base.env.ts).
 
 Options:
-  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  --cwd <path>             Directory containing *.env.ts modules (default: ., auto-detects ./envs)
   -h, --help               Show help for list
 
 Examples:
@@ -2365,19 +3482,47 @@ function parseCliArgs(args: string[]): CliCommand {
     projects,
     flat: false,
   };
-  const command = args[0];
-  if (command === "--help" || command === "-h") {
-    return { name: "help", description: "Show help", options, args: [] };
+  let cmdIndex = -1;
+  let helpBeforeCommand = false;
+  for (let idx = 0; idx < args.length; idx++) {
+    const token = args[idx];
+    if (token === "--") break;
+    if (token.startsWith("-")) {
+      if (token === "--help" || token === "-h") {
+        helpBeforeCommand = true;
+      }
+      const eqIdx = token.indexOf("=");
+      const baseFlag = eqIdx > 2 ? token.slice(0, eqIdx) : token;
+      if (eqIdx === -1 && VALUE_OPTIONS.has(baseFlag)) {
+        idx++;
+      }
+      continue;
+    }
+    cmdIndex = idx;
+    break;
   }
-  if (command === "--version" || command === "-v" || command === "version") {
-    return { name: "version", description: "Show version", options, args: [] };
+  if (cmdIndex === -1) {
+    helpBeforeCommand = true;
   }
-  const parsedArgs: string[] = [];
 
-  for (let i = 1; i < args.length; i++) {
-    const arg = args[i];
+  let command = cmdIndex >= 0 ? args[cmdIndex] : undefined;
+  const optionArgs =
+    cmdIndex > 0
+      ? [...args.slice(0, cmdIndex), ...args.slice(cmdIndex + 1)]
+      : cmdIndex === 0
+        ? args.slice(1)
+        : args;
+  const parsedArgs: string[] = [];
+  let requestedMode: "help" | "version" | null = null;
+  let hasPositionalAfterHelp = false;
+
+  for (let i = 0; i < optionArgs.length; i++) {
+    const arg = optionArgs[i];
     if (command === "exec" && arg === "--") {
-      parsedArgs.push(...args.slice(i));
+      if (requestedMode === "help") {
+        hasPositionalAfterHelp = true;
+      }
+      parsedArgs.push(...optionArgs.slice(i));
       break;
     }
 
@@ -2398,10 +3543,14 @@ function parseCliArgs(args: string[]): CliCommand {
         return inlineValue;
       }
       i++;
-      if (i >= args.length) {
+      if (i >= optionArgs.length) {
         throw new Error(missingMessage);
       }
-      return args[i];
+      const nextValue = optionArgs[i];
+      if (!allowEmptyInline && nextValue.length === 0) {
+        throw new Error(missingMessage);
+      }
+      return nextValue;
     };
 
     switch (flag) {
@@ -2564,28 +3713,38 @@ function parseCliArgs(args: string[]): CliCommand {
       }
       case "--help":
       case "-h":
-        return {
-          name: "help",
-          description: "Show help",
-          options,
-          args: command ? [command] : [],
-        };
+        requestedMode ??= "help";
+        break;
       case "--version":
       case "-v":
-        return {
-          name: "version",
-          description: "Show version",
-          options,
-          args: [],
-        };
+        requestedMode ??= "version";
+        break;
       default:
         if (arg.startsWith("-")) {
           throw new Error(
             `Unknown option: ${arg}\nUse 'genenvs help' to see available options`,
           );
         }
+        if (requestedMode === "help") {
+          hasPositionalAfterHelp = true;
+        }
         parsedArgs.push(arg);
     }
+  }
+
+  if (requestedMode === "version") {
+    if (command || parsedArgs.length > 0) {
+      throw new Error("version command does not accept positional arguments");
+    }
+    command = "version";
+  } else if (requestedMode === "help" && !command) {
+    command = "help";
+  }
+
+  if (!command) {
+    throw new Error(
+      "Missing command\nUse 'genenvs help' to see available commands",
+    );
   }
 
   if (
@@ -2740,6 +3899,23 @@ function parseCliArgs(args: string[]): CliCommand {
     throw new Error(
       "--secret-store, --secret-store-kind, and --remote-key-prefix can only be used with kubernetes --only external-secret or gitops",
     );
+  }
+
+  if (requestedMode === "help" && command !== "help") {
+    if (
+      (helpBeforeCommand && parsedArgs.length > 0) ||
+      hasPositionalAfterHelp
+    ) {
+      throw new Error(
+        "help command accepts at most one argument: help [command]",
+      );
+    }
+    return {
+      name: "help",
+      description: "Show help",
+      options,
+      args: [command],
+    };
   }
 
   switch (command) {
@@ -2902,6 +4078,16 @@ function parseCliArgs(args: string[]): CliCommand {
         options,
         args: parsedArgs,
       };
+    case "version":
+      if (parsedArgs.length !== 0) {
+        throw new Error("version command does not accept positional arguments");
+      }
+      return {
+        name: "version",
+        description: "Show version",
+        options,
+        args: [],
+      };
     case "help":
       if (parsedArgs.length > 1) {
         throw new Error(
@@ -2929,6 +4115,7 @@ function parseCliArgs(args: string[]): CliCommand {
  */
 async function validateDirectory(dir: string): Promise<string> {
   const absPath = path.resolve(dir);
+  await assertNoSymlinkedAncestors(process.cwd(), absPath, dir);
   try {
     const dirStat = await stat(absPath);
     if (!dirStat.isDirectory()) {
@@ -2985,14 +4172,12 @@ export async function runCli() {
 
     const command = parseCliArgs(args);
     const callerCwd = process.cwd();
-    let autoDiscoveredCwd = false;
     if (
       !command.options.cwdExplicit &&
       AUTO_DISCOVER_CWD_COMMANDS.has(command.name)
     ) {
       const discoveredDir = await resolveAutoDiscoveredCwd(callerCwd);
       if (discoveredDir) {
-        autoDiscoveredCwd = true;
         command.options.cwd = discoveredDir;
       }
     }
@@ -3000,10 +4185,16 @@ export async function runCli() {
       command.options.cwd !== callerCwd
         ? path.resolve(callerCwd, command.options.cwd)
         : callerCwd;
-    const rebaseBaseDir = autoDiscoveredCwd ? callerCwd : moduleCwd;
+    const rebaseBaseDir = callerCwd;
 
-    // Validate and change directory if --cwd is specified (import resolves/creates cwd itself)
-    if (command.name !== "import" && command.options.cwd !== callerCwd) {
+    // Validate and change directory if --cwd is specified (help/version/init/import don't require pre-existing chdir)
+    if (
+      command.name !== "import" &&
+      command.name !== "init" &&
+      command.name !== "help" &&
+      command.name !== "version" &&
+      moduleCwd !== callerCwd
+    ) {
       const targetDir = await validateDirectory(command.options.cwd);
       process.chdir(targetDir);
       command.options.cwd = targetDir;
@@ -3020,7 +4211,11 @@ export async function runCli() {
       }
     }
 
-    if (!command.options.watch) {
+    if (
+      command.name !== "help" &&
+      command.name !== "version" &&
+      !command.options.watch
+    ) {
       if (command.options.secretsJson !== undefined) {
         setSecretOverrides(
           await loadSecretsInput(
@@ -3060,10 +4255,20 @@ export async function runCli() {
       // get absolute path
       const rebaseDir = path.resolve(rebaseBaseDir, command.options.rebase);
 
-      // Reject existing files, but let generation create directories only after
-      // the complete export plan has passed validation.
+      // Reject existing files or symlinked ancestors, but let generation create
+      // directories only after the complete export plan has passed validation.
+      await assertNoSymlinkedAncestors(
+        rebaseBaseDir,
+        rebaseDir,
+        command.options.rebase,
+      );
       try {
-        const rebaseStat = await stat(rebaseDir);
+        const rebaseStat = await lstat(rebaseDir);
+        if (rebaseStat.isSymbolicLink()) {
+          throw new Error(
+            `Path must not be a symbolic link: ${command.options.rebase}`,
+          );
+        }
         if (!rebaseStat.isDirectory()) {
           throw new Error(`Path is not a directory: ${command.options.rebase}`);
         }
@@ -3074,8 +4279,22 @@ export async function runCli() {
       const envDir = command.options.flat
         ? rebaseDir
         : path.join(rebaseDir, ".envs");
+      if (!command.options.flat) {
+        await assertNoSymlinkedAncestors(rebaseDir, envDir, envDir);
+        try {
+          const envDirStat = await lstat(envDir);
+          if (envDirStat.isSymbolicLink()) {
+            throw new Error(`Path must not be a symbolic link: ${envDir}`);
+          }
+          if (!envDirStat.isDirectory()) {
+            throw new Error(`Path is not a directory: ${envDir}`);
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
       command.options.rebase = envDir;
-      if (command.name === "generate") {
+      if (command.name === "generate" && !command.options.watch) {
         console.log(`Output directory set to: ${envDir}`);
       }
     }
@@ -3096,16 +4315,32 @@ export async function runCli() {
             rebaseBaseDir,
           );
         } else {
+          const envName = command.args[0];
           const baseDir = command.options.rebase ?? process.cwd();
-          await generateEnvByName({
-            dryRun: command.options.dryRun,
-            envName: command.args[0],
-            outputRoot: baseDir,
-            noEnvComments: command.options.noEnvComments,
-            projects: command.options.projects,
-            flat: command.options.flat,
-            allowPlaintextSecrets: command.options.allowPlaintextSecrets,
-          });
+          const { config, modulePath } = await loadEnvironmentForCli(
+            envName,
+            process.cwd(),
+          );
+          try {
+            await generateEnv(config, {
+              dryRun: command.options.dryRun,
+              envName,
+              fileIndent: "  ",
+              sourceModulePath: modulePath,
+              outputRoot: baseDir,
+              noEnvComments: command.options.noEnvComments,
+              projects: command.options.projects,
+              flat: command.options.flat,
+              allowPlaintextSecrets: command.options.allowPlaintextSecrets,
+            });
+          } catch (error) {
+            const message =
+              error instanceof Error ? error.message : String(error);
+            if (message.startsWith(`${envName}: `)) {
+              throw error;
+            }
+            throw new Error(`${envName}: ${message}`);
+          }
         }
         break;
       case "check":
@@ -3200,9 +4435,10 @@ export async function runCli() {
         break;
       case "init":
         await runInit(
-          command.options.cwd,
+          moduleCwd,
           command.options.dryRun,
           command.args[0],
+          callerCwd,
         );
         break;
       case "import":

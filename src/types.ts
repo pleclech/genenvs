@@ -164,7 +164,7 @@ export type RenderEnvOptions = Readonly<{
   sourceModulePath?: string;
   /** Indentation used by JavaScript and TypeScript serializers. */
   fileIndent?: string;
-  /** Omit comments and headers from .env output. */
+  /** Omit generated headers across formats and field comments in .env output. */
   noEnvComments?: boolean;
   /** Only render matching projects. */
   projects?: readonly string[];

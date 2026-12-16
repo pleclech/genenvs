@@ -20,7 +20,7 @@ Type-safe environment configuration generator for any stack (powered by [Bun](ht
 ![Side-by-side overview: TypeScript schema definition (base.env.ts and prod.env.ts) alongside bunx genenvs check, redacted diff base prod, and dry-run YAML output](https://raw.githubusercontent.com/pleclech/genenvs/main/docs/demo.svg)
 
 > [!NOTE]
-> The demo below emits `config.yaml` via `genenvs generate`. If you want to inject variables into a process (`genenvs exec`) or compile Kubernetes manifests (`genenvs kubernetes`), add a `file: ".env"` export target in `makeConfig(...)`.
+> This preview emits `config.yaml` via `genenvs generate`; the Quick Start below uses `file: ".env"` (required for `genenvs exec` and `genenvs kubernetes`).
 
 <details>
 <summary>Full demo schema, commands &amp; output (copyable transcript)</summary>
@@ -146,15 +146,15 @@ Add to `.npmrc`:
 ### Option A: Try the starter (`init`)
 
 ```bash
-bun add -d @atoc/genenvs        # install once in your project (or prefix commands with `bunx -p @atoc/genenvs`)
+bun add -d @atoc/genenvs        # install once in your project (or run `bunx -p @atoc/genenvs genenvs <cmd>` without installing)
 
 # Scaffold directly into ./envs (auto-discovered by genenvs without --cwd)
-bunx genenvs init envs
+bunx genenvs init
 bunx genenvs check
 bunx genenvs generate local --dry-run
 ```
 
-*(Prefer a temporary sandbox folder first? Run `bunx genenvs init` to scaffold into `./env-examples/` and pass `--cwd env-examples` to commands.)*
+*(Prefer a custom folder? Run `bunx genenvs init my-envs` and pass `--cwd my-envs` to commands.)*
 
 Creates `envs/` (`base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`) exporting `.env`, validates all 3 modules, and prints a dry-run `.env` preview:
 
@@ -186,7 +186,7 @@ DATABASE_NAME="myapp"
 Write `.env` to your **repo root**, write inside `envs/`, or inject variables straight into a process in memory:
 
 ```bash
-# Write .env at the repo root (when using auto-discovered ./envs)
+# Write .env at the repo root (--rebase resolves relative to your current directory)
 bunx genenvs generate local --rebase . --flat
 
 # Or write beside the module (envs/.env)
@@ -196,22 +196,28 @@ bunx genenvs generate local
 bunx genenvs exec local -- printenv DATABASE_PORT
 ```
 
-*(If you ran `genenvs init` without `envs`, use `--cwd env-examples --rebase .. --flat` to write `.env` at the repo root.)*
-
 See [Secrets](#secrets) when you are ready to add your first secret.
 
 ### Key Conventions
 
 - **Auto-discovery (`./envs`):** When `--cwd` is omitted and `.` has no `*.env.ts` files, `genenvs` automatically loads `./envs/*.env.ts`. Examples in the docs assume `./envs`; pass `--cwd <dir>` only for custom locations.
-- **File naming:** Name environments `<env>.env.ts` (each must `export const config`). Reserve `base.env.ts` for shared schemas/defaults (validated by `check`, skipped by `list` and `diff --all --disk`).
-- **Reading env vars (`envVar()` vs `getEnvVar()`):** Use `envVar("VAR", fallback)` inside ArkType `.default(...)` in `base.env.ts` (lazy thunk evaluated when `makeEnv()` runs), and `getEnvVar("VAR", fallback)` for immediate reads in `<env>.env.ts` overrides.
+- **File naming:** Name environments `<env>.env.ts` (each must `export const config`). Reserve `base.env.ts` for shared schemas/defaults (it must also `export const config` so `check` can validate it, and is skipped by `list` and `diff --all --disk`).
 - **Nested defaults (`{}`):** Pass `{}` for nested objects whose fields all have defaults (e.g., `database: {}`) so ArkType populates them instead of reporting a missing key.
 - **Output selection & targets (`keys`):** `keys` takes leading-dot schema paths (e.g., `keys: [".database"]`); only listed paths are emitted. `exec` and `kubernetes` read `file: ".env"` targets, while `generate` writes `.env`, `.yaml`/`.yml`, `.toml`, and `.js`/`.ts`.
-- **Output paths & `--rebase`:** `dirs` resolves relative to `--cwd` without `..` traversal. Use `--rebase . --flat` (with auto-discovered `./envs`) or `--cwd envs --rebase .. --flat` (when `--cwd` is explicit) to write directly to the repo root.
+- **Output paths & `--rebase`:** `dirs` resolves relative to `--cwd` without `..` traversal. `--rebase <path>` always resolves relative to your current directory, so `--rebase . --flat` writes directly to the repo root whether `./envs` is auto-discovered or `--cwd` is passed.
+
+#### Env Helper Cheat Sheet
+
+| Helper | Where to use | Evaluated | Secret / Redacted? |
+| --- | --- | --- | --- |
+| `envVar("VAR", fallback)` | Schema `.default(...)` in `base.env.ts` | Lazy (when `makeEnv()` runs) | No (public config) |
+| `getEnvVar("VAR", fallback)` | Direct values in `<env>.env.ts` overrides | Immediate (at module import) | No (public config) |
+| `secretEnv("VAR", desc?)` | Required secret string field in schema | Lazy (when `makeEnv()` runs) | Yes (`[REDACTED]`, needs opt-in) |
+| `secretEnvVar("VAR")` | Custom schema `.default(...)` with `.configure({ secret: true, sourceEnv: "VAR" })` | Lazy (when `makeEnv()` runs) | Yes (when paired with `secret: true`) |
 
 ### Option B: Import existing `.env` files (`import`)
 
-Convert existing `.env` or `.env.example` files into typed `base.env.ts` + `<env>.env.ts` modules (with automatic secret detection, never writing plaintext secrets into `*.env.ts`):
+Convert existing `.env` or `.env.example` files into typed `base.env.ts` + `<env>.env.ts` modules (with automatic secret detection, never writing plaintext secrets into `*.env.ts`). Note that `import` writes to `--cwd` (default `.`), so pass `--cwd envs` to match `init`'s auto-discovered `./envs` layout:
 
 ```bash
 # Single file (creates base.env.ts + local.env.ts)
@@ -277,7 +283,7 @@ export const config = baseConfig.withEnv(localEnv);
 bunx genenvs generate local
 ```
 
-Produces `config/config.yaml`:
+Produces `envs/config/config.yaml` (relative to `./envs`, or `config/config.yaml` if modules live at repo root):
 
 ```yaml
 # file generated on: 2026-12-12T08:00:00.000Z - do not edit all modification will be lost !
@@ -299,12 +305,14 @@ Store your modules in `envs/` (auto-discovered from your repo root without `--cw
 {
   "scripts": {
     "env:check": "genenvs check",
-    "env:diff": "genenvs diff --all --disk",
+    "env:diff": "genenvs diff local --disk --rebase . --flat",
     "env:generate": "genenvs generate local --rebase . --flat",
     "dev": "genenvs exec local -- bun run start"
   }
 }
 ```
+
+*(If your workflow gives each environment its own committed output path inside `envs/`, use `"env:diff": "genenvs diff --all --disk"` in CI; `init`'s starter files all write `.env`, so use `genenvs diff local --disk --rebase . --flat`.)*
 
 ## Secrets
 
@@ -441,7 +449,7 @@ host: "10.0.1.10"
 
 | Extension | Notes |
 | --- | --- |
-| `.env` | Flattens nested keys with `_`, uppercases names (plus optional `prefix`), JSON-encodes arrays/leaf objects, writes `null`/`undefined` as `null`, rejects colliding names |
+| `.env` | Flattens nested keys with `_`, uppercases names (plus optional `prefix`), JSON-encodes arrays/leaf objects, writes `null`/`undefined` as `null`, rejects colliding/invalid names; escapes `$` for Bun's `.env` loader (prefer `exec` for secrets containing both quotes and `$` with non-Bun parsers) |
 | `.yaml` / `.yml` | Standards-compliant YAML |
 | `.toml` | Standards-compliant TOML (rejects `null` and `undefined`, which TOML does not support) |
 | `.js` / `.ts` | ES module default exports (`.ts` adds `as const`) |
@@ -497,7 +505,7 @@ See the full SDK reference and `ExportConfig` table in [Programmatic API](https:
 
 1. **Validate schemas without secrets:** `bunx genenvs check`
 2. **Verify required secrets exist in CI/deploy env:** `bunx genenvs secrets prod --verify`
-3. **Catch drift in committed outputs (if using `generate`):** `bunx genenvs diff --all --disk`
+3. **Catch drift in committed outputs (if using `generate`):** `bunx genenvs diff local --disk --rebase . --flat` *(or `diff --all --disk` when each env writes to its own path)*
 4. **Deliver secrets in memory & keep generated files gitignored:** `bunx genenvs exec prod --project api --allow-plaintext-secrets -- ...`
 
 ## Development

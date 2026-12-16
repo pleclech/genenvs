@@ -333,4 +333,39 @@ describe("runImport", () => {
       API_TOKEN: "x",
     });
   });
+
+  test("keeps oversized >53-bit integer IDs as strings without precision loss", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "genenvs-import-bigint-"));
+    const envFile = path.join(dir, ".env.prod");
+    await writeFile(envFile, "SNOWFLAKE_ID=9007199254740993\nPORT=8080\n");
+
+    await runImport({
+      inputs: [`prod=${envFile}`],
+      cwd: dir,
+      dryRun: false,
+      packageImport: path.resolve(import.meta.dir, "index.ts"),
+    });
+
+    const baseContent = await readFile(path.join(dir, "base.env.ts"), "utf8");
+    expect(baseContent).toContain('"9007199254740993"');
+    expect(baseContent).not.toContain("9007199254740992");
+    expect(baseContent).toContain('PORT: type("number.integer").default(8080)');
+  });
+
+  test("detects plural secret key names via isLikelySecret", () => {
+    for (const pluralKey of [
+      "SECRETS",
+      "TOKENS",
+      "PASSWORDS",
+      "API_KEYS",
+      "PRIVATE_KEYS",
+      "ACCESS_KEYS",
+      "CLIENT_SECRETS",
+      "CERTIFICATES",
+      "SSH_KEYS",
+    ]) {
+      expect(isLikelySecret(pluralKey, ["hunter2"])).toBe(true);
+    }
+    expect(isLikelySecret("PUBLIC_HOST", ["localhost"])).toBe(false);
+  });
 });

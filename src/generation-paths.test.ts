@@ -16,10 +16,15 @@ import {
   makeConfig,
   makeEnv,
   renderEnv,
+  scope,
   secretEnv,
   secretEnvVar,
+  trimEnd,
+  trimStart,
   type,
 } from "./index";
+import { resolveSchemaSecretMetadata } from "./schema";
+import { redactSecretValue } from "./secrets";
 
 const Schema = type({ value: "unknown" });
 
@@ -296,6 +301,18 @@ describe("generation destination safety", () => {
     ).rejects.toThrow(/source module/i);
     expect(await readFile(sourceModule, "utf8")).toBe(
       "export const config = 'keep me';",
+    );
+
+    const siblingModule = path.join(outputRoot, "base.env.ts");
+    await writeFile(siblingModule, "export const keep = true;");
+    await expect(
+      generate(
+        outputRoot,
+        createConfig("unsafe", { file: "base.env.ts", dirs: ["."] }),
+      ),
+    ).rejects.toThrow(/\.env\.ts source module/i);
+    expect(await readFile(siblingModule, "utf8")).toBe(
+      "export const keep = true;",
     );
   });
 
@@ -1013,6 +1030,500 @@ export const config = makeConfig(makeEnv(Schema, { host: "dev.internal" }), {
       noEnvComments: true,
     });
     expect((await stat(publicTarget)).mode & 0o777).toBe(0o644);
+  });
+
+  test("secretEnvVar works with constrained ArkType schemas when unset and validates when set", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-constrained-secret-"));
+    const envKey = "GENENVS_TEST_CONSTRAINED_DB_URL";
+    const original = process.env[envKey];
+    delete process.env[envKey];
+
+    try {
+      const ConstrainedSchema = type({
+        port: type("number.integer").default(5432),
+        db: {
+          host: type("string").default("localhost"),
+          url: type("string.url")
+            .configure({ secret: true, sourceEnv: envKey })
+            .default(secretEnvVar(envKey)),
+        },
+      });
+
+      const unsetEnv = makeEnv(ConstrainedSchema, { db: {} });
+      expect(unsetEnv.port).toBe(5432);
+      expect(unsetEnv.db.host).toBe("localhost");
+
+      const unsetConfig = makeConfig(unsetEnv, {
+        file: "config.env",
+        dirs: ["."],
+        keys: [".port", ".db"],
+      });
+
+      const [redacted] = renderEnv(unsetConfig, {
+        generatedAt: new Date(0),
+        noEnvComments: true,
+        outputRoot,
+        secrets: "redact",
+      });
+      expect(redacted.content).toBe(
+        'PORT=5432\nDB_HOST="localhost"\nDB_URL="[REDACTED]"\n',
+      );
+
+      expect(() =>
+        renderEnv(unsetConfig, {
+          generatedAt: new Date(0),
+          outputRoot,
+          secrets: "include",
+        }),
+      ).toThrow(
+        `required secret environment variable <${envKey}> for field <db.url> is not set`,
+      );
+
+      process.env[envKey] = "not-a-url";
+      expect(() => makeEnv(ConstrainedSchema, { db: {} })).toThrow(
+        /must be a URL string/,
+      );
+
+      process.env[envKey] = "https://db.example.com:5432/app";
+      const validConfig = makeConfig(makeEnv(ConstrainedSchema, { db: {} }), {
+        file: "config.env",
+        dirs: ["."],
+        keys: [".port", ".db"],
+      });
+      const [included] = renderEnv(validConfig, {
+        generatedAt: new Date(0),
+        noEnvComments: true,
+        outputRoot,
+        secrets: "include",
+      });
+      expect(included.content).toBe(
+        'PORT=5432\nDB_HOST="localhost"\nDB_URL="https://db.example.com:5432/app"\n',
+      );
+    } finally {
+      if (original === undefined) {
+        delete process.env[envKey];
+      } else {
+        process.env[envKey] = original;
+      }
+    }
+  });
+
+  test("trimStart and trimEnd handle empty char without looping", () => {
+    expect(trimStart("abc", "")).toBe("abc");
+    expect(trimEnd("abc", "")).toBe("abc");
+  });
+
+  test("redacts root and nested pattern-index secret fields and supports null-prototype env objects", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-pattern-secret-"));
+    const PatternSchema = type({
+      host: "string",
+      "[/^SEC_/]": type("string").configure({ secret: true }),
+      dyn: {
+        pub: "string",
+        "[/^API_/]": type("string").configure({ secret: true }),
+      },
+    });
+    const env = makeEnv(PatternSchema, {
+      host: "localhost",
+      SEC_TOKEN: "TOP_SECRET_ROOT",
+      dyn: {
+        pub: "ok",
+        API_KEY: "TOP_SECRET_NESTED",
+      },
+    });
+    const nullProtoEnv: typeof env = Object.assign(Object.create(null), env, {
+      $schema: env.$schema,
+    });
+    const config = makeConfig(nullProtoEnv, {
+      file: "config.yaml",
+      dirs: ["."],
+      keys: [".host", ".SEC_TOKEN", ".dyn"],
+    });
+
+    expect(() =>
+      renderEnv(config, {
+        generatedAt: new Date(0),
+        outputRoot,
+        secrets: "error",
+      }),
+    ).toThrow(/requires an explicit rendering policy/);
+
+    const [redacted] = renderEnv(config, {
+      generatedAt: new Date(0),
+      noEnvComments: true,
+      outputRoot,
+      secrets: "redact",
+    });
+    expect(Bun.YAML.parse(redacted.content)).toEqual({
+      host: "localhost",
+      SEC_TOKEN: "[REDACTED]",
+      dyn: {
+        pub: "ok",
+        API_KEY: "[REDACTED]",
+      },
+    });
+  });
+
+  test("redacts index-signature secrets inside arrays and strips __proto__ in makeEnv", async () => {
+    const outputRoot = await mkdtemp(joinTmp("genenvs-arr-index-secret-"));
+    const ArrayIndexSchema = type({
+      items: type({
+        pub: "string",
+        "[/^api/]": type("string").configure({ secret: true }),
+      }).array(),
+    });
+    const env = makeEnv(ArrayIndexSchema, {
+      items: [{ pub: "visible", apiKey: "LEAKED_INDEX_IN_ARRAY" }],
+    });
+    const config = makeConfig(env, {
+      file: "config.yaml",
+      dirs: ["."],
+      keys: [".items"],
+    });
+
+    expect(() =>
+      renderEnv(config, {
+        generatedAt: new Date(0),
+        outputRoot,
+        secrets: "error",
+      }),
+    ).toThrow(/requires an explicit rendering policy/);
+
+    const [redacted] = renderEnv(config, {
+      generatedAt: new Date(0),
+      noEnvComments: true,
+      outputRoot,
+      secrets: "redact",
+    });
+    expect(Bun.YAML.parse(redacted.content)).toEqual({
+      items: [{ pub: "visible", apiKey: "[REDACTED]" }],
+    });
+
+    const ProtoSchema = type({ metadata: "object" });
+    const parsedInput = JSON.parse(
+      '{"metadata":{"__proto__":{"polluted":true},"ok":"yes"}}',
+    ) as { metadata: Record<string, unknown> };
+    const safeEnv = makeEnv(ProtoSchema, parsedInput);
+    expect(Object.hasOwn(safeEnv.metadata, "__proto__")).toBe(false);
+    expect(
+      (safeEnv.metadata as { polluted?: boolean }).polluted,
+    ).toBeUndefined();
+    expect(safeEnv.metadata).toEqual({ ok: "yes" });
+  });
+
+  test("rejects a symlinked outputRoot itself", async () => {
+    const realOutside = await mkdtemp(joinTmp("genenvs-root-outside-"));
+    const parentDir = await mkdtemp(joinTmp("genenvs-root-parent-"));
+    const symlinkRoot = path.join(parentDir, "linked-out");
+    await symlink(realOutside, symlinkRoot);
+
+    await expect(
+      generate(symlinkRoot, createConfig("safe", { dirs: ["."] })),
+    ).rejects.toThrow(/must not be a symbolic link/i);
+    expect(
+      await readFile(path.join(realOutside, "config.env"), "utf8").catch(
+        () => null,
+      ),
+    ).toBeNull();
+  });
+
+  test("makeEnv rejects nullish input via validation error instead of TypeError", () => {
+    const NullCheckSchema = type({ a: "string" });
+    expect(() =>
+      makeEnv(NullCheckSchema, null as unknown as { a: string }),
+    ).toThrow(/Environment validation errors|must be an object/);
+  });
+
+  test("preserves missing secret markers and sibling defaults inside arrays, records, and union branches for constrained secretEnvVar", () => {
+    const ComplexSchema = type({
+      items: type({
+        url: type("string.url")
+          .configure({ secret: true, sourceEnv: "ITEM_URL" })
+          .default(secretEnvVar("ITEM_URL")),
+        tag: type("string").default("v1"),
+      }).array(),
+      services: {
+        "[string]": {
+          url: type("string.url")
+            .configure({ secret: true, sourceEnv: "SVC_URL" })
+            .default(secretEnvVar("SVC_URL")),
+          host: type("string").default("localhost"),
+        },
+      },
+      mode: type({
+        kind: '"token"',
+        secret: type("string.url")
+          .configure({ secret: true, sourceEnv: "MODE_URL" })
+          .default(secretEnvVar("MODE_URL")),
+      }).or({ kind: '"none"' }),
+    });
+
+    const complexEnv = makeEnv(ComplexSchema, {
+      items: [{} as { url: string; tag: string }],
+      services: { billing: {} as { url: string; host: string } },
+      mode: { kind: "token" } as { kind: "token"; secret: string },
+    });
+
+    const redactedCfg = makeConfig(complexEnv, {
+      file: "config.yaml",
+      dirs: ["."],
+      keys: [".items", ".services", ".mode"],
+    });
+    const [redactedArtifact] = renderEnv(redactedCfg, {
+      generatedAt: new Date(0),
+      outputRoot: "/tmp/out",
+      secrets: "redact",
+    });
+    expect(redactedArtifact.content).toContain('tag: "v1"');
+    expect(redactedArtifact.content).toContain('host: "localhost"');
+    expect(redactedArtifact.content).toContain('"[REDACTED]"');
+
+    expect(() =>
+      renderEnv(redactedCfg, {
+        generatedAt: new Date(0),
+        outputRoot: "/tmp/out",
+        secrets: "include",
+      }),
+    ).toThrow(/ITEM_URL|SVC_URL|MODE_URL/);
+  });
+
+  test("makeEnv preserves missing secret markers and sibling defaults when a container schema itself uses .default()", () => {
+    const DbSchema = type({
+      url: type("string.url")
+        .configure({ secret: true, sourceEnv: "DB_URL" })
+        .default(secretEnvVar("DB_URL")),
+      host: type("string").default("localhost"),
+    });
+    const EnvSchema = type({
+      env: "string",
+      db: DbSchema.default(
+        () =>
+          ({}) as unknown as {
+            url: string;
+            host: string;
+          },
+      ),
+    });
+
+    const env = makeEnv(EnvSchema, { env: "base" } as {
+      env: string;
+      db: { url: string; host: string };
+    });
+    const cfg = makeConfig(env, {
+      file: "config.yaml",
+      dirs: ["."],
+      keys: [".env", ".db"],
+    });
+
+    const [redacted] = renderEnv(cfg, {
+      generatedAt: new Date(0),
+      outputRoot: "/tmp/out",
+      secrets: "redact",
+    });
+    expect(redacted.content).toContain('host: "localhost"');
+    expect(redacted.content).toContain('url: "[REDACTED]"');
+
+    expect(() =>
+      renderEnv(cfg, {
+        generatedAt: new Date(0),
+        outputRoot: "/tmp/out",
+        secrets: "include",
+      }),
+    ).toThrow(/DB_URL/);
+  });
+
+  test("redacts DAG-shared object references across multiple branches and preserves recursive defaults/secrets at depth >= 3", () => {
+    const DagScope = scope({
+      Node: {
+        name: "string",
+        secret: secretEnv("TOK"),
+        "left?": "Node",
+        "right?": "Node",
+      },
+    });
+    const SharedNodeSchema = DagScope.export().Node;
+    const sharedObj = {
+      name: "shared-node",
+      secret: "DIRECT_SHARED_SECRET",
+    };
+    const dagEnv = makeEnv(SharedNodeSchema, {
+      name: "root",
+      secret: "ROOT_SEC",
+      left: sharedObj,
+      right: sharedObj,
+    } as never);
+    (dagEnv as { left: unknown; right: unknown }).left = sharedObj;
+    (dagEnv as { left: unknown; right: unknown }).right = sharedObj;
+
+    const dagCfg = makeConfig(dagEnv, {
+      file: "dag.yaml",
+      dirs: ["."],
+      keys: [".left", ".right"],
+    });
+    const [dagRendered] = renderEnv(dagCfg, {
+      generatedAt: new Date(0),
+      outputRoot: "/tmp/out",
+      secrets: "redact",
+    });
+    expect(dagRendered.content).not.toContain("DIRECT_SHARED_SECRET");
+    expect(dagRendered.content.match(/\[REDACTED\]/g)?.length).toBe(2);
+
+    const RecScope = scope({
+      Node: {
+        label: "string",
+        port: type("number.integer").default(5432),
+        otherSecret: secretEnv("OTHER_SEC"),
+        secret: type("string >= 100")
+          .configure({ secret: true, sourceEnv: "NODE_SECRET" })
+          .default(secretEnvVar("NODE_SECRET")),
+        "next?": "Node",
+      },
+    });
+    const RecSchema = RecScope.export().Node;
+    const recEnv = makeEnv(RecSchema, {
+      label: "root",
+      next: {
+        label: "child",
+        next: { label: "grandchild" },
+      },
+    } as never);
+    const recCfg = makeConfig(recEnv, {
+      file: "rec.yaml",
+      dirs: ["."],
+      keys: [".next"],
+    });
+    const [recRendered] = renderEnv(recCfg, {
+      generatedAt: new Date(0),
+      outputRoot: "/tmp/out",
+      secrets: "redact",
+    });
+    expect(recRendered.content).toContain("port: 5432");
+    expect(recRendered.content.match(/port: 5432/g)?.length).toBe(2);
+    expect(
+      recRendered.content.match(/otherSecret: "\[REDACTED\]"/g)?.length,
+    ).toBe(2);
+  });
+
+  test("generateEnv rejects a non-existent outputRoot whose parent traverses a symlink", async () => {
+    const parent = await mkdtemp(joinTmp("genenvs-outroot-anc-"));
+    const outside = path.join(parent, "outside");
+    const inside = path.join(parent, "inside");
+    await mkdir(outside, { recursive: true });
+    await mkdir(inside, { recursive: true });
+    await symlink(outside, path.join(inside, "link"));
+
+    await expect(
+      generate(
+        path.join(inside, "link", "sub"),
+        createConfig("safe", { dirs: ["."] }),
+      ),
+    ).rejects.toThrow(/symbolic link/i);
+    expect(
+      await readFile(path.join(outside, "sub", "config.env"), "utf8").catch(
+        () => null,
+      ),
+    ).toBeNull();
+  });
+
+  test("redactSecretValue and resolveSchemaSecretMetadata terminate safely on cyclic graphs", async () => {
+    const cyclicObj: Record<string, unknown> = {
+      secret: "x",
+      miss: "\0__GENENVS_MISSING_SECRET__:MY_SECRET",
+    };
+    cyclicObj.self = cyclicObj;
+
+    expect(() =>
+      redactSecretValue(cyclicObj, [], [{ segments: ["secret"] }]),
+    ).toThrow(/circular reference in secret value/i);
+
+    const CyclicSchema = type({
+      dyn: { "[/^API_/]": type("string").configure({ secret: true }) },
+    });
+    const cyclicArr: unknown[] = [];
+    cyclicArr.push(cyclicArr, { API_TOKEN: "tok" });
+    const resolved = resolveSchemaSecretMetadata(CyclicSchema as never, {
+      dyn: cyclicArr,
+    });
+    expect(resolved.secretPaths.some((p) => p.path === "dyn.API_TOKEN")).toBe(
+      true,
+    );
+  });
+
+  test("renderEnv enforces secret policies on morph.out inside index signatures", () => {
+    const MorphSchema = type({
+      morphOutSecret: {
+        "[string]": type("string").pipe(
+          (s) => s.trim(),
+          type("string").configure({ secret: true }),
+        ),
+      },
+    });
+    const cfg = makeConfig(
+      makeEnv(MorphSchema, {
+        morphOutSecret: { a: "  LEAKED_MORPH_OUT  " },
+      }),
+      {
+        file: "config.yaml",
+        dirs: ["."],
+        keys: [".morphOutSecret"],
+      },
+    );
+
+    expect(() =>
+      renderEnv(cfg, { generatedAt: new Date(0), outputRoot: "." }),
+    ).toThrow(/secret/i);
+
+    const redacted = renderEnv(cfg, {
+      generatedAt: new Date(0),
+      outputRoot: ".",
+      secrets: "redact",
+    });
+    expect(redacted[0].content).not.toContain("LEAKED_MORPH_OUT");
+    expect(redacted[0].content).toContain('a: "[REDACTED]"');
+  });
+
+  test("renderEnv preserves public sibling properties alongside direct nested index secrets", () => {
+    const MatrixSchema = type({
+      matrix: {
+        "[string]": {
+          publicName: type("string").default("PUB_DEFAULT"),
+          "[string]": type("string").configure({ secret: true }),
+        },
+      },
+    });
+    const matrixEnv = makeEnv(MatrixSchema, {
+      matrix: {
+        row1: {
+          publicName: "my-row",
+          col1: "SECRET_VAL",
+        },
+      },
+    });
+
+    const redactedCfg = makeConfig(matrixEnv, {
+      file: "config.yaml",
+      dirs: ["."],
+      keys: [".matrix"],
+    });
+    const redacted = renderEnv(redactedCfg, {
+      generatedAt: new Date(0),
+      outputRoot: ".",
+      secrets: "redact",
+    });
+    expect(redacted[0].content).toContain('publicName: "my-row"');
+    expect(redacted[0].content).not.toContain("SECRET_VAL");
+    expect(redacted[0].content).toContain('col1: "[REDACTED]"');
+
+    const publicOnlyCfg = makeConfig(matrixEnv, {
+      file: "public.yaml",
+      dirs: ["."],
+      keys: [".matrix.row1.publicName"],
+    });
+    const publicOnly = renderEnv(publicOnlyCfg, {
+      generatedAt: new Date(0),
+      outputRoot: ".",
+    });
+    expect(publicOnly[0].content).toContain('publicName: "my-row"');
   });
 });
 

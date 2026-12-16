@@ -67,9 +67,9 @@ bunx genenvs diff prod --disk
 Example `genenvs check` output:
 
 ```text
-✓ local
+Changed working directory to: /path/to/project/envs
 ✓ prod
-Checked 2 environments
+Checked 1 environment
 ```
 
 If a required secret is missing or empty when `--allow-plaintext-secrets` is passed, `genenvs` fails closed instead of silently writing an empty string:
@@ -111,7 +111,7 @@ DB_PASS="local-dev-pass" API_KEY="tok_local_123" \
 
 ### Option B: In-memory file or stdin (`--secrets-yaml`, `--secrets-json`, `--secrets-env`)
 
-Pass a flat `KEY: value` map matching your `secretEnv("VAR_NAME")` names (e.g., `DB_PASS`, not schema dot-paths like `db.pass`) without polluting your outer shell environment. The three loader flags are mutually exclusive; pass at most one per invocation:
+Pass a flat `KEY: value` map matching your `secretEnv("VAR_NAME")` names (e.g., `DB_PASS`, not schema dot-paths like `db.pass`) without polluting your outer shell environment. The three loader flags are mutually exclusive; pass at most one per invocation (prefer `--secrets-yaml` or `--secrets-json` if secret values contain both `"` and `$`, since generated `.env` files escape `$` for Bun's `.env` loader):
 
 ```yaml
 # .secrets.local.yaml (gitignored)
@@ -203,7 +203,7 @@ Or migrate directly from an existing `.env.prod` without leaving extra plaintext
 
 ```bash
 bunx genenvs import prod=.env.prod --cwd envs --extract-secrets-yaml - \
-  | (cd envs && sops -e --input-type yaml --output-type yaml /dev/stdin > secrets.prod.enc.yaml)
+  | (cd envs && sops -e --filename-override secrets.prod.enc.yaml --input-type yaml --output-type yaml /dev/stdin > secrets.prod.enc.yaml)
 
 # Quick sanity check that decryption and required keys match before proceeding:
 sops -d envs/secrets.prod.enc.yaml | bunx genenvs secrets prod --secrets-yaml - --verify
@@ -304,7 +304,7 @@ bw get notes "prod-api-secrets" \
 
 If a team prefers GUI or hardware-key secret management for local development:
 
-1. Store an environment's `KEY: value` YAML pairs in a KeePassXC entry's **Notes** field (for example under `MyApp/local` or `MyApp/prod`). If you are migrating from an existing `.env`, run `bunx genenvs import .env --extract-secrets-yaml -` to produce ready-to-paste `KEY: value` YAML on stdout.
+1. Store an environment's `KEY: value` YAML pairs in a KeePassXC entry's **Notes** field (for example under `MyApp/local` or `MyApp/prod`). If you are migrating from an existing `.env`, run `bunx genenvs import .env --cwd envs --extract-secrets-yaml -` to produce ready-to-paste `KEY: value` YAML on stdout.
 2. Pipe the entry into `genenvs` at runtime (`keepassxc-cli` prompts for your master password on `/dev/tty`, leaving stdout as clean YAML; add `-k /path/to/keyfile` or `--yubikey <slot>` when needed):
 
 ```bash

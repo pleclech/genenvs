@@ -1,26 +1,43 @@
 import { lstat, mkdir } from "node:fs/promises";
 import path from "node:path";
+import { assertNoSymlinkedAncestors } from "./render";
 
 /**
  * Initializes example environment files in the specified directory
  * @param cwd - Base working directory
  * @param dryRun - Preview what would be created without writing files
- * @param targetDirArg - Target subdirectory or path relative to cwd (default: env-examples)
+ * @param targetDirArg - Target subdirectory or path relative to cwd (default: envs)
+ * @param callerCwd - Original caller working directory used for copy-pasteable next-step hints
  * @throws Error if initialization fails or files already exist
  */
+function formatShellPath(value: string): string {
+  return /[\s'"\\$`]/.test(value) ? JSON.stringify(value) : value;
+}
+
 export async function runInit(
   cwd: string,
   dryRun: boolean,
-  targetDirArg = "env-examples",
+  targetDirArg = "envs",
+  callerCwd = cwd,
 ) {
   const examplesDir = path.resolve(cwd, targetDirArg);
-  const relDir = path.relative(cwd, examplesDir) || ".";
-  const isAutoEnvs = relDir === "envs";
-  const cwdFlag = isAutoEnvs ? "" : ` --cwd ${relDir}`;
+  const relFromCaller = path.relative(callerCwd, examplesDir) || ".";
+  const displayDir =
+    relFromCaller.startsWith("..") || path.isAbsolute(relFromCaller)
+      ? examplesDir
+      : relFromCaller;
+  const quotedDisplayDir = formatShellPath(displayDir);
+  const isAutoEnvs = displayDir === "envs";
+  const cwdFlag = isAutoEnvs ? "" : ` --cwd ${quotedDisplayDir}`;
   const rootRebaseCmd = isAutoEnvs
     ? "bunx genenvs generate local --rebase . --flat"
-    : `bunx genenvs generate local --cwd ${relDir} --rebase .. --flat`;
+    : `bunx genenvs generate local --cwd ${quotedDisplayDir} --rebase . --flat`;
 
+  await assertNoSymlinkedAncestors(
+    callerCwd,
+    examplesDir,
+    `Cannot initialize: ${examplesDir}`,
+  );
   try {
     const examplesStat = await lstat(examplesDir);
     if (examplesStat.isSymbolicLink()) {
@@ -36,8 +53,7 @@ export async function runInit(
   }
 
   // Template files with comprehensive comments
-  const baseEnvTemplate = `
-// Welcome to genenvs! This file defines your base environment configuration.
+  const baseEnvTemplate = `// Welcome to genenvs! This file defines your base environment configuration.
 // It establishes the schema for all your environment variables and provides
 // default values. Other environment files (local.env.ts, prod.env.ts) will
 // override these values as needed.
@@ -54,12 +70,12 @@ const DatabaseSchema = type({
   port: type("number.integer").default(envVar("DB_PORT", 5432)),
   name: type("string").default(envVar("DB_NAME", "myapp")),
   // Add fail-closed secrets with secretEnv("DB_PASS", "Database password")
-  // (import secretEnv from "@atoc/genenvs" above; see docs/secrets.md)
+  // (import secretEnv from "@atoc/genenvs" above; see https://github.com/pleclech/genenvs/blob/main/docs/secrets.md)
 });
 
 // Define your complete application schema
 // This validates all configuration at runtime
-export const AppSchema = type({
+export const EnvSchema = type({
   env: "string",           // Current environment name
   debug: "boolean",        // Debug mode flag
   port: type("number.integer").default(3000),  // Server port
@@ -68,7 +84,7 @@ export const AppSchema = type({
 
 // Create the base environment with default values
 // This serves as the foundation for all other environments
-export const baseEnv = makeEnv(AppSchema, {
+export const baseEnv = makeEnv(EnvSchema, {
   env: "base",
   debug: false,  // Production defaults
   database: {},  // Use all defaults from schema
@@ -89,11 +105,11 @@ export const config = makeConfig(baseEnv, {
 // Only specify what's different from the base configuration.
 
 import { makeEnv } from "@atoc/genenvs";
-import { baseEnv, AppSchema, config as baseConfig } from "./base.env";
+import { baseEnv, EnvSchema, config as baseConfig } from "./base.env";
 
 // Create local environment by extending base with overrides
 // Only the overridden values need to be specified
-export const localEnv = makeEnv(AppSchema, baseEnv, {
+export const localEnv = makeEnv(EnvSchema, baseEnv, {
   env: "local",           // Environment identifier
   debug: true,            // Enable debug mode for development
   database: { 
@@ -112,16 +128,16 @@ export const config = baseConfig.withEnv(localEnv);
 // Never commit sensitive values — mark secret fields with secretEnv("VAR_NAME") instead.
 
 import { getEnvVar, makeEnv } from "@atoc/genenvs";
-import { baseEnv, AppSchema, config as baseConfig } from "./base.env";
+import { baseEnv, EnvSchema, config as baseConfig } from "./base.env";
 
 // Production environment with production-ready overrides
-export const prodEnv = makeEnv(AppSchema, baseEnv, {
-  env: "production",
+export const prodEnv = makeEnv(EnvSchema, baseEnv, {
+  env: "prod",
   debug: false,           // Never debug in production
   database: {
     // Use getEnvVar() for immediate reads in overrides (envVar without "get" is for lazy schema .default() thunks in base.env.ts)
     host: getEnvVar("DB_HOST", "prod-db.example.com"),  // External DB host
-    port: 5432,                                          // Standard production port
+    port: getEnvVar("DB_PORT", 5432),                    // Standard production port
     name: getEnvVar("DB_NAME", "myapp_prod"),           // Production database
   }
 });
@@ -175,12 +191,12 @@ Visit the [main README](https://github.com/pleclech/genenvs#readme) or run \`bun
    \`\`\`
 2. **Compare local vs. prod safely**:
    \`\`\`bash
-   bunx genenvs diff local prod${cwdFlag}
+   bunx genenvs diff local prod${cwdFlag}   # exits 1 when differences exist
    \`\`\`
 3. **Preview or generate configurations**:
    \`\`\`bash
    bunx genenvs generate local${cwdFlag} --dry-run
-   # Write .env beside these files (${relDir}/.env):
+   # Write .env beside these files (${displayDir}/.env):
    bunx genenvs generate local${cwdFlag}
    # Or write .env directly at the project root:
    ${rootRebaseCmd}
@@ -208,6 +224,11 @@ Visit the [main README](https://github.com/pleclech/genenvs#readme) or run \`bun
 
   for (const file of files) {
     const filePath = path.join(examplesDir, file.name);
+    await assertNoSymlinkedAncestors(
+      callerCwd,
+      examplesDir,
+      `Cannot initialize: ${examplesDir}`,
+    );
     try {
       await lstat(filePath);
       throw new Error(`Cannot initialize: ${filePath} already exists`);
@@ -237,7 +258,9 @@ Visit the [main README](https://github.com/pleclech/genenvs#readme) or run \`bun
   console.log(`\n🚀 Next steps:`);
   if (isAutoEnvs) {
     console.log(`   bunx genenvs check`);
-    console.log(`   bunx genenvs diff local prod`);
+    console.log(
+      `   bunx genenvs diff local prod   # exits 1 when differences exist`,
+    );
     console.log(`   bunx genenvs generate local --dry-run`);
     console.log(
       `   bunx genenvs generate local --rebase . --flat   # write .env to repo root`,
@@ -247,17 +270,21 @@ Visit the [main README](https://github.com/pleclech/genenvs#readme) or run \`bun
       `\n💡 ./envs is auto-discovered when --cwd is omitted. Customize *.env.ts and add secretEnv(...) when ready.`,
     );
   } else {
-    console.log(`   bunx genenvs check --cwd ${relDir}`);
-    console.log(`   bunx genenvs diff local prod --cwd ${relDir}`);
-    console.log(`   bunx genenvs generate local --cwd ${relDir} --dry-run`);
+    console.log(`   bunx genenvs check --cwd ${quotedDisplayDir}`);
     console.log(
-      `   bunx genenvs generate local --cwd ${relDir} --rebase .. --flat   # write .env to parent dir`,
+      `   bunx genenvs diff local prod --cwd ${quotedDisplayDir}   # exits 1 when differences exist`,
     );
     console.log(
-      `   bunx genenvs exec local --cwd ${relDir} -- printenv DATABASE_PORT`,
+      `   bunx genenvs generate local --cwd ${quotedDisplayDir} --dry-run`,
     );
     console.log(
-      `\n💡 Tip: use "genenvs init envs" to scaffold directly into ./envs (auto-discovered without --cwd), and add secretEnv(...) when ready.`,
+      `   bunx genenvs generate local --cwd ${quotedDisplayDir} --rebase . --flat   # write .env to repo root`,
+    );
+    console.log(
+      `   bunx genenvs exec local --cwd ${quotedDisplayDir} -- printenv DATABASE_PORT`,
+    );
+    console.log(
+      `\n💡 Tip: use "genenvs init" (defaults to ./envs) for auto-discovery without --cwd, and add secretEnv(...) when ready.`,
     );
   }
 }

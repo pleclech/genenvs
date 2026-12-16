@@ -95,11 +95,15 @@ Store `/run/myapp/secrets.prod.yaml` in RAM-backed `tmpfs` with `0600` permissio
 
 ### Pattern A: GitOps with External Secrets Operator / Vault / CSI (Recommended)
 
-In GitOps clusters using [External Secrets Operator](https://external-secrets.io/) (or Vault / Secret Store CSI), keep secret values out of your config pipeline entirely. Use `--only gitops` to emit a `ConfigMap` and a matching `ExternalSecret` together from your schema's `secretEnv(...)` metadata (or split them with `--only configmap` and `--only external-secret`), with **no decryption keys** or `--allow-plaintext-secrets` needed. Customize store references with `--secret-store`, `--secret-store-kind`, and optional `--remote-key-prefix` (defaults to `<env>/<project>`):
+In GitOps clusters using [External Secrets Operator](https://external-secrets.io/) (or Vault / Secret Store CSI), keep secret values out of your config pipeline entirely. Use `--only gitops` to emit a `ConfigMap` and a matching `ExternalSecret` together from your schema's `secretEnv(...)` metadata (or split them with `--only configmap` and `--only external-secret`), with **no decryption keys** or `--allow-plaintext-secrets` needed. Customize store references with `--secret-store`, `--secret-store-kind` (`ClusterSecretStore` by default, or `SecretStore` for namespace-scoped stores), and optional `--remote-key-prefix` (defaults to `<env>/<project>`):
 
 ```bash
 bunx genenvs kubernetes prod --project api --only gitops \
   --namespace prod --secret-store vault-backend --remote-key-prefix prod/api
+
+# Or target a namespace-scoped SecretStore:
+bunx genenvs kubernetes prod --project api --only external-secret \
+  --namespace prod --secret-store vault-backend --secret-store-kind SecretStore
 ```
 
 Output:
@@ -156,11 +160,11 @@ bunx genenvs generate prod --project api-public --no-env-comments
 ```
 
 ```yaml
-# kustomization.yaml
+# kustomization.yaml (auto-discovered ./envs writes under envs/api-public/.env)
 configMapGenerator:
   - name: api-config
     envs:
-      - api-public/.env
+      - envs/api-public/.env
 ```
 
 ### Pattern D: Imperative CI (`kubectl apply -f -`)
@@ -307,7 +311,7 @@ When your runtime expects generated files (`.env`, `.yaml`, `.toml`, `.js`/`.ts`
 # Write only non-secret frontend config (no sops key needed)
 bunx genenvs generate prod --project web
 
-# Write all configs including secrets into a clean output folder (--rebase resolves relative to repo root when ./envs is auto-discovered)
+# Write all configs including secrets into a clean output folder (--rebase resolves relative to your current directory)
 sops exec-env envs/secrets.prod.enc.yaml \
   'bunx genenvs generate prod --rebase ./dist --flat --allow-plaintext-secrets'
 ```

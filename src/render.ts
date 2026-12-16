@@ -3,9 +3,9 @@ import path from "node:path";
 import { envValueToString, serializeEnvObject } from "./env";
 import { serializeJsObject, serializeJsValue } from "./js";
 import {
-  getSchemaDescriptions,
   getValueFromPath,
   minimizeKeys,
+  resolveSchemaSecretMetadata,
 } from "./schema";
 import {
   assertNoMissingSecrets,
@@ -61,10 +61,97 @@ function serializeObject(value: unknown, options: SerializeOptions): string {
   }
 }
 
+const SYSTEM_ANCESTOR_DIRS = new Set([
+  "/tmp",
+  "/var",
+  "/private",
+  "/private/tmp",
+  "/private/var",
+  "/home",
+  "/Users",
+]);
+
+export async function assertNoSymlinkedAncestors(
+  anchorDir: string,
+  targetPath: string,
+  label = targetPath,
+): Promise<void> {
+  const resolvedAnchor = path.resolve(anchorDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const relative = path.relative(resolvedAnchor, resolvedTarget);
+
+  if (
+    relative !== "" &&
+    !relative.startsWith("..") &&
+    !path.isAbsolute(relative)
+  ) {
+    let current = resolvedAnchor;
+    for (const segment of relative.split(path.sep)) {
+      if (!segment || segment === ".") continue;
+      current = path.join(current, segment);
+      try {
+        const segmentStat = await lstat(current);
+        if (segmentStat.isSymbolicLink()) {
+          throw new Error(
+            current === resolvedTarget
+              ? `${label} must not be a symbolic link (<${current}>)`
+              : `${label} must not traverse a symbolic link (<${current}>)`,
+          );
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          break;
+        }
+        throw error;
+      }
+    }
+    return;
+  }
+
+  const rootDir = path.parse(resolvedTarget).root;
+  let current = resolvedTarget;
+  while (current && current !== rootDir && !SYSTEM_ANCESTOR_DIRS.has(current)) {
+    try {
+      const currentStat = await lstat(current);
+      if (currentStat.isSymbolicLink()) {
+        throw new Error(
+          current === resolvedTarget
+            ? `${label} must not be a symbolic link (<${current}>)`
+            : `${label} must not traverse a symbolic link (<${current}>)`,
+        );
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 export async function validateDestinationPath(
   outputRoot: string,
   destination: string,
 ): Promise<void> {
+  await assertNoSymlinkedAncestors(
+    process.cwd(),
+    outputRoot,
+    `output root <${outputRoot}>`,
+  );
+  try {
+    const rootStat = await lstat(outputRoot);
+    if (rootStat.isSymbolicLink()) {
+      throw new Error(
+        `output root <${outputRoot}> must not be a symbolic link`,
+      );
+    }
+    if (!rootStat.isDirectory()) {
+      throw new Error(`output root <${outputRoot}> must be a directory`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
   const relativePath = path.relative(outputRoot, destination);
   let currentPath = outputRoot;
 
@@ -155,6 +242,9 @@ function collectRenderedEnvVariables(
 
   const name =
     `${prefix ? `${prefix}_` : ""}${nameSegments.join("_")}`.toUpperCase();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    throw new Error(`invalid ENV key <${name}>`);
+  }
   if (variables.has(name)) {
     throw new Error(`duplicate ENV key <${name}>`);
   }
@@ -196,7 +286,7 @@ export function renderEnv<T extends ExportEnvSchema>(
     outputRoot: baseDir,
     projects: _projects,
     secrets = "error",
-    sourceModulePath: modFIlename,
+    sourceModulePath: modFilename,
   } = options;
   if (!(["error", "redact", "include"] as const).includes(secrets)) {
     throw new Error(`invalid secret rendering policy <${secrets}>`);
@@ -204,7 +294,7 @@ export function renderEnv<T extends ExportEnvSchema>(
   const isProjectsFiltered = _projects && _projects.length > 0;
   const projects = new Set(_projects ?? []);
   const outputRoot = path.resolve(baseDir);
-  const sourceModulePath = modFIlename ? path.resolve(modFIlename) : undefined;
+  const sourceModulePath = modFilename ? path.resolve(modFilename) : undefined;
   const plannedFiles = new Map<
     string,
     {
@@ -215,13 +305,10 @@ export function renderEnv<T extends ExportEnvSchema>(
       variables?: Map<string, RenderedEnvVariable>;
     }
   >();
-  const descriptions = getSchemaDescriptions(_config.env.$schema);
-  const secretPaths = Object.entries(descriptions)
-    .filter(([, metadata]) => metadata.secret)
-    .map(([secretPath]) => ({
-      path: secretPath,
-      segments: secretPath.split("."),
-    }));
+  const { descriptions, secretPaths } = resolveSchemaSecretMetadata(
+    _config.env.$schema,
+    _config.env,
+  );
 
   const filteredConfig = _config.paths.filter((config) => {
     if (isProjectsFiltered && !projects.has(config.project ?? "default")) {
@@ -296,17 +383,15 @@ export function renderEnv<T extends ExportEnvSchema>(
     }
     const stripDotPrefix =
       stripSegments.length > 0 ? `${stripSegments.join(".")}.` : "";
-    const scopedDescriptions =
-      stripDotPrefix === ""
-        ? descriptions
-        : Object.fromEntries(
-            Object.entries(descriptions)
-              .filter(([descPath]) => descPath.startsWith(stripDotPrefix))
-              .map(([descPath, meta]) => [
-                descPath.slice(stripDotPrefix.length),
-                meta,
-              ]),
-          );
+    const scopedDescriptions: typeof descriptions =
+      stripDotPrefix === "" ? descriptions : Object.create(null);
+    if (stripDotPrefix !== "") {
+      for (const [descPath, meta] of Object.entries(descriptions)) {
+        if (descPath.startsWith(stripDotPrefix)) {
+          scopedDescriptions[descPath.slice(stripDotPrefix.length)] = meta;
+        }
+      }
+    }
 
     for (const dir of config.dirs) {
       if (path.isAbsolute(dir)) {
@@ -323,13 +408,16 @@ export function renderEnv<T extends ExportEnvSchema>(
 
       if (isOutsideOutputRoot) {
         throw new Error(
-          `in file "${modFIlename ?? "<unknown>"}" destination <${filename}> resolving to <${absPath}> must be inside the output root <${outputRoot}>`,
+          `in file "${modFilename ?? "<unknown>"}" destination <${filename}> resolving to <${absPath}> must be inside the output root <${outputRoot}>`,
         );
       }
 
-      if (sourceModulePath && absPath === sourceModulePath) {
+      if (
+        (sourceModulePath && absPath === sourceModulePath) ||
+        path.basename(absPath).toLowerCase().endsWith(".env.ts")
+      ) {
         throw new Error(
-          `output destination <${absPath}> must not overwrite its source module`,
+          `output destination <${absPath}> must not overwrite a .env.ts source module`,
         );
       }
 
@@ -665,7 +753,7 @@ export async function generateEnv<T extends ExportEnvSchema>(
   envName: string,
   config: Prettify<ExportEnv<T>>,
   fileIndent: string,
-  modFIlename: string,
+  modFilename: string,
   baseDir: string,
   testWriter?: Writer,
   noEnvComments?: boolean,
@@ -794,8 +882,9 @@ export async function generateEnv<T extends ExportEnvSchema>(
           stagedFile.tempPath,
           stagedFile.hasSecrets ? 0o600 : targetStat.mode & 0o7777,
         );
-        stagedFile.backupPath = `${stagedFile.absPath}.genenvs-${crypto.randomUUID()}.bak`;
-        await rename(stagedFile.absPath, stagedFile.backupPath);
+        const backupPath = `${stagedFile.absPath}.genenvs-${crypto.randomUUID()}.bak`;
+        await rename(stagedFile.absPath, backupPath);
+        stagedFile.backupPath = backupPath;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
@@ -806,12 +895,18 @@ export async function generateEnv<T extends ExportEnvSchema>(
   } catch (error) {
     for (const stagedFile of stagedFiles.toReversed()) {
       if (stagedFile.committed) {
-        await rm(stagedFile.absPath, { force: true });
+        try {
+          await rm(stagedFile.absPath, { force: true });
+        } catch {}
       }
       if (stagedFile.backupPath) {
-        await rename(stagedFile.backupPath, stagedFile.absPath);
+        try {
+          await rename(stagedFile.backupPath, stagedFile.absPath);
+        } catch {}
       }
-      await rm(stagedFile.tempPath, { force: true });
+      try {
+        await rm(stagedFile.tempPath, { force: true });
+      } catch {}
     }
     throw error;
   }
