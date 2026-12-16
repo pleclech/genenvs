@@ -1,6 +1,6 @@
 {
   "name": "@atoc/genenvs",
-  "version": "2.4.1",
+  "version": "2.5.0",
   "description": "Type-safe environment configuration generator for any stack (powered by Bun and ArkType). Validate, diff, and emit .env, YAML, TOML, JS/TS, Kubernetes YAML, or JSON manifests.",
   "keywords": [
     "env",

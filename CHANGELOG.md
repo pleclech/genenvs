@@ -4,6 +4,22 @@ All notable changes to `@atoc/genenvs` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.5.0]
+
+### Added
+- `--out-dir <path>` option on `generate` and `diff --disk` to write or compare `<path>/<dirs>/<file>` directly from caller cwd without a `.envs` wrapper (and composable with `--flat` for single-directory flattening).
+- `./envs` auto-discovery when `--cwd` is omitted and `.` contains no `*.env.ts` modules (while `init [dir]` scaffolds into `./envs` by default or a custom directory).
+- Per-command help (`genenvs <command> --help` and `genenvs help <command>`) without interfering with `exec` child arguments after `--`.
+
+### Fixed
+- Scoped caller-relative path resolution across `--cwd`, `import`, `secrets`, `exec`, `--out-dir`, `--rebase`, and `--watch`.
+- Hardened secret sanitization and redaction across `docs --format json-schema` (mutually recursive `scope()` `$defs`, direct and named nested index signatures, recursive array/tuple index values, refined/union string key signatures, and morph `in`/`out`), `diff --disk` (`.env` multiline/commented keys and non-`.env` heuristic blocking), `redactSecretValue`, and `resolveSchemaSecretMetadata`.
+- Preserved leaf morphs and `.pipe(...)` container defaults/transforms during `makeEnv()` recovery when a refined `secretEnvVar(...)` is unset.
+- Tightened symlink/ancestor traversal checks (`assertNoSymlinkedAncestors`), Kubernetes DNS label/subdomain validation, `.env` carriage-return/quote safety (`quoteEnvString`), dual-instance `ArkErrors` detection, and packed-artifact external `arktype` resolution.
+
+### Documentation
+- Overhauled [README.md](./README.md), [docs/cli-reference.md](./docs/cli-reference.md), [docs/secrets.md](./docs/secrets.md), [docs/delivery-adapters.md](./docs/delivery-adapters.md), and [docs/api.md](./docs/api.md) for newcomer clarity, `--out-dir` vs `--rebase` vs `--flat` workflows, explicit `--secrets-*` discovery behavior, and CLI/API parity.
+
 ## [2.4.1]
 
 ### Added
