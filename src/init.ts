@@ -3,11 +3,23 @@ import path from "node:path";
 
 /**
  * Initializes example environment files in the specified directory
- * @param cwd - Working directory where to create the env-examples folder
+ * @param cwd - Base working directory
+ * @param dryRun - Preview what would be created without writing files
+ * @param targetDirArg - Target subdirectory or path relative to cwd (default: env-examples)
  * @throws Error if initialization fails or files already exist
  */
-export async function runInit(cwd: string, dryRun: boolean) {
-  const examplesDir = path.join(cwd, "env-examples");
+export async function runInit(
+  cwd: string,
+  dryRun: boolean,
+  targetDirArg = "env-examples",
+) {
+  const examplesDir = path.resolve(cwd, targetDirArg);
+  const relDir = path.relative(cwd, examplesDir) || ".";
+  const isAutoEnvs = relDir === "envs";
+  const cwdFlag = isAutoEnvs ? "" : ` --cwd ${relDir}`;
+  const rootRebaseCmd = isAutoEnvs
+    ? "bunx genenvs generate local --rebase . --flat"
+    : `bunx genenvs generate local --cwd ${relDir} --rebase .. --flat`;
 
   try {
     const examplesStat = await lstat(examplesDir);
@@ -155,24 +167,27 @@ For comprehensive documentation including:
 
 Visit the [main README](https://github.com/pleclech/genenvs#readme) or run \`bunx genenvs <command> --help\`.
 
-## 🚀 Quick Start
+## 🚀 Quick Start${isAutoEnvs ? " (`./envs` is auto-discovered when `--cwd` is omitted)" : ""}
 
 1. **Validate all environments**:
    \`\`\`bash
-   bunx genenvs check --cwd env-examples
+   bunx genenvs check${cwdFlag}
    \`\`\`
 2. **Compare local vs. prod safely**:
    \`\`\`bash
-   bunx genenvs diff local prod --cwd env-examples
+   bunx genenvs diff local prod${cwdFlag}
    \`\`\`
 3. **Preview or generate configurations**:
    \`\`\`bash
-   bunx genenvs generate local --cwd env-examples --dry-run
-   bunx genenvs generate local --cwd env-examples
+   bunx genenvs generate local${cwdFlag} --dry-run
+   # Write .env beside these files (${relDir}/.env):
+   bunx genenvs generate local${cwdFlag}
+   # Or write .env directly at the project root:
+   ${rootRebaseCmd}
    \`\`\`
 4. **Inject variables in memory without writing a \`.env\` file**:
    \`\`\`bash
-   bunx genenvs exec local --cwd env-examples -- printenv DATABASE_PORT
+   bunx genenvs exec local${cwdFlag} -- printenv DATABASE_PORT
    \`\`\`
 
 ## ⚠️ Important Notes
@@ -180,7 +195,7 @@ Visit the [main README](https://github.com/pleclech/genenvs#readme) or run \`bun
 - **Don't edit generated \`.env\` files** - they get overwritten
 - **Use \`secretEnv("VAR_NAME")\`** for sensitive data so outputs stay \`[REDACTED]\` unless \`--allow-plaintext-secrets\` is passed
 - **Commit \`.env.ts\` files** but never generated \`.env\` files containing secrets
-- **Test configurations** with \`bunx genenvs generate <env> --cwd env-examples --dry-run\`
+- **Test configurations** with \`bunx genenvs generate <env>${cwdFlag} --dry-run\`
 `;
 
   // Write template files
@@ -203,6 +218,9 @@ Visit the [main README](https://github.com/pleclech/genenvs#readme) or run \`bun
 
   if (dryRun) {
     console.log(`Would create genenvs examples in: ${examplesDir}`);
+    for (const file of files) {
+      console.log(`  ${file.name}`);
+    }
     return;
   }
 
@@ -217,13 +235,29 @@ Visit the [main README](https://github.com/pleclech/genenvs#readme) or run \`bun
 
   console.log(`\n✅ Successfully initialized genenvs examples!`);
   console.log(`\n🚀 Next steps:`);
-  console.log(`   bunx genenvs check --cwd env-examples`);
-  console.log(`   bunx genenvs diff local prod --cwd env-examples`);
-  console.log(`   bunx genenvs generate local --cwd env-examples --dry-run`);
-  console.log(
-    `   bunx genenvs exec local --cwd env-examples -- printenv DATABASE_PORT`,
-  );
-  console.log(
-    `\n💡 Customize the *.env.ts files, rename env-examples/ (e.g. to envs/), and add secretEnv(...) when ready.`,
-  );
+  if (isAutoEnvs) {
+    console.log(`   bunx genenvs check`);
+    console.log(`   bunx genenvs diff local prod`);
+    console.log(`   bunx genenvs generate local --dry-run`);
+    console.log(
+      `   bunx genenvs generate local --rebase . --flat   # write .env to repo root`,
+    );
+    console.log(`   bunx genenvs exec local -- printenv DATABASE_PORT`);
+    console.log(
+      `\n💡 ./envs is auto-discovered when --cwd is omitted. Customize *.env.ts and add secretEnv(...) when ready.`,
+    );
+  } else {
+    console.log(`   bunx genenvs check --cwd ${relDir}`);
+    console.log(`   bunx genenvs diff local prod --cwd ${relDir}`);
+    console.log(`   bunx genenvs generate local --cwd ${relDir} --dry-run`);
+    console.log(
+      `   bunx genenvs generate local --cwd ${relDir} --rebase .. --flat   # write .env to parent dir`,
+    );
+    console.log(
+      `   bunx genenvs exec local --cwd ${relDir} -- printenv DATABASE_PORT`,
+    );
+    console.log(
+      `\n💡 Tip: use "genenvs init envs" to scaffold directly into ./envs (auto-discovered without --cwd), and add secretEnv(...) when ready.`,
+    );
+  }
 }

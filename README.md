@@ -19,6 +19,9 @@ Type-safe environment configuration generator for any stack (powered by [Bun](ht
 
 ![Side-by-side overview: TypeScript schema definition (base.env.ts and prod.env.ts) alongside bunx genenvs check, redacted diff base prod, and dry-run YAML output](https://raw.githubusercontent.com/pleclech/genenvs/main/docs/demo.svg)
 
+> [!NOTE]
+> The demo below emits `config.yaml` via `genenvs generate`. If you want to inject variables into a process (`genenvs exec`) or compile Kubernetes manifests (`genenvs kubernetes`), add a `file: ".env"` export target in `makeConfig(...)`.
+
 <details>
 <summary>Full demo schema, commands &amp; output (copyable transcript)</summary>
 
@@ -144,15 +147,19 @@ Add to `.npmrc`:
 
 ```bash
 bun add -d @atoc/genenvs        # install once in your project (or prefix commands with `bunx -p @atoc/genenvs`)
-bunx genenvs init
-bunx genenvs check --cwd env-examples
-bunx genenvs generate local --cwd env-examples --dry-run
+
+# Scaffold directly into ./envs (auto-discovered by genenvs without --cwd)
+bunx genenvs init envs
+bunx genenvs check
+bunx genenvs generate local --dry-run
 ```
 
-Creates `env-examples/` (`base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`) exporting `.env`, validates all 3 modules, and prints a dry-run `.env` preview:
+*(Prefer a temporary sandbox folder first? Run `bunx genenvs init` to scaffold into `./env-examples/` and pass `--cwd env-examples` to commands.)*
+
+Creates `envs/` (`base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`) exporting `.env`, validates all 3 modules, and prints a dry-run `.env` preview:
 
 ```text
-Changed working directory to: .../env-examples
+Changed working directory to: .../envs
 ✓ base
 ✓ local
 ✓ prod
@@ -160,8 +167,8 @@ Checked 3 environments
 ```
 
 ```text
-Changed working directory to: .../env-examples
-generating env file: local → .../env-examples/.env
+Changed working directory to: .../envs
+generating env file: local → .../envs/.env
 ```
 
 ```ini
@@ -174,22 +181,31 @@ DATABASE_PORT=5433
 DATABASE_NAME="myapp"
 ```
 
-Run a real write or inject those `.env` variables straight into a command:
+Write `.env` to your **repo root**, write inside `envs/`, or inject variables straight into a process in memory:
 
 ```bash
-bunx genenvs generate local --cwd env-examples
-# Or run without writing a file to disk:
-bunx genenvs exec local --cwd env-examples -- printenv DATABASE_PORT
+# Write .env at the repo root (when using auto-discovered ./envs)
+bunx genenvs generate local --rebase . --flat
+
+# Or write beside the module (envs/.env)
+bunx genenvs generate local
+
+# Or run without writing any .env file to disk:
+bunx genenvs exec local -- printenv DATABASE_PORT
 ```
 
-When ready for your own project, rename `env-examples/` to `envs/`, customize `base.env.ts`, pass `--cwd envs` to commands, and see [Secrets](#secrets) to add your first secret.
+*(If you ran `genenvs init` without `envs`, use `--cwd env-examples --rebase .. --flat` to write `.env` at the repo root.)*
+
+See [Secrets](#secrets) when you are ready to add your first secret.
 
 > [!NOTE]
 > **Conventions when authoring your own `*.env.ts`:**
+> - **Auto-discovery of `./envs`:** When `--cwd` is omitted and the current directory has no `*.env.ts` files, `genenvs` automatically loads modules from `./envs` (if `./envs/*.env.ts` exists). With auto-discovered `./envs`, `--rebase` resolves relative to your current directory (so `--rebase . --flat` writes to the repo root). When `--cwd <dir>` is passed explicitly, `--rebase` resolves relative to `--cwd`.
 > - Name environment files `<env>.env.ts` (each must `export const config`). `base.env.ts` holds shared schemas/defaults (skipped by `list` and `diff --all --disk`, and validated by `check`, which requires `export const config`). `env: "string"` in examples is an optional naming convention, not required by `makeConfig`.
+> - **`envVar()` vs `getEnvVar()`:** Use `envVar("VAR", fallback)` inside ArkType `.default(...)` in `base.env.ts` (lazy thunk evaluated when `makeEnv()` runs). Use `getEnvVar("VAR", fallback)` for immediate reads inside `<env>.env.ts` overrides such as `prod.env.ts`.
 > - Pass `{}` for nested objects whose fields all have defaults (e.g., `database: {}`). Omitting `{}` causes ArkType to fail with a missing-key error instead of filling nested defaults.
 > - `keys` uses leading-dot schema paths (e.g., `keys: [".database"]`); only paths listed in `keys` are emitted. `genenvs exec` and `genenvs kubernetes` only read `file: ".env"` targets; `genenvs generate` writes `.env`, `.yaml`/`.yml`, `.toml`, and `.js`/`.ts`.
-> - `dirs` resolves relative to `--cwd` (e.g., `dirs: ["./api"]` with `--cwd envs` writes to `envs/api/`), and `..` traversal is disallowed in `dirs`. To write generated files at the repo root or another folder outside `envs/`, pass `--rebase .. --flat` (or `--rebase <dir>`).
+> - `dirs` resolves relative to `--cwd` (e.g., `dirs: ["./api"]` with `envs/` writes to `envs/api/`), and `..` traversal is disallowed in `dirs`. Use `--rebase . --flat` (with auto-discovered `./envs`) or `--cwd envs --rebase .. --flat` to write generated files directly to the repo root.
 
 ### Option B: Import existing `.env` files (`import`)
 
@@ -275,14 +291,15 @@ database:
 
 ### Recommended project scripts
 
-Store your modules in `envs/` and wrap common commands in `package.json` scripts so you don't have to repeat `--cwd envs` on every invocation:
+Store your modules in `envs/` (auto-discovered from your repo root without `--cwd`) and wrap common commands in `package.json` scripts:
 
 ```json
 {
   "scripts": {
-    "env:check": "genenvs check --cwd envs",
-    "env:diff": "genenvs diff --all --disk --cwd envs",
-    "dev": "genenvs exec local --cwd envs -- bun run start"
+    "env:check": "genenvs check",
+    "env:diff": "genenvs diff --all --disk",
+    "env:generate": "genenvs generate local --rebase . --flat",
+    "dev": "genenvs exec local -- bun run start"
   }
 }
 ```

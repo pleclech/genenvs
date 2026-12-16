@@ -789,6 +789,14 @@ for (const [index, name] of ["local", "prod", "local"].entries()) {
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("Would create");
+    for (const file of [
+      "base.env.ts",
+      "local.env.ts",
+      "prod.env.ts",
+      "README.md",
+    ]) {
+      expect(result.stdout).toContain(file);
+    }
     expect(await pathExists(path.join(initRoot, "env-examples"))).toBe(false);
   });
 
@@ -2905,7 +2913,7 @@ export const config = makeConfig(
       },
       {
         cmd: "init",
-        expected: ["genenvs init [options]", "--dry-run"],
+        expected: ["genenvs init [dir] [options]", "--dry-run"],
         unexpected: ["--secret-store-kind"],
       },
     ];
@@ -3108,5 +3116,94 @@ export const config = makeConfig(
     expect(await realpath(parsed.cwd)).toBe(await realpath(repoRoot));
     expect(parsed.host).toBe("10.0.1.10");
     expect(parsed.dbPass).toBe("caller-root-secret");
+  });
+
+  test("init [dir] scaffolds directly into ./envs and rejects extra arguments", async () => {
+    const repoRoot = await mkdtemp(path.join(tmpdir(), "genenvs-init-envs-"));
+
+    const badArgs = await runCli(["init", "envs", "extra"], repoRoot);
+    expect(badArgs.exitCode).not.toBe(0);
+    expect(badArgs.stderr).toContain("at most one argument");
+
+    const init = await runCli(["init", "envs"], repoRoot);
+    expect(init.exitCode).toBe(0);
+    expect(init.stdout).toContain("bunx genenvs check");
+    expect(init.stdout).not.toContain("bunx genenvs check --cwd");
+    expect(init.stdout).toContain(
+      "bunx genenvs generate local --rebase . --flat",
+    );
+
+    for (const file of [
+      "base.env.ts",
+      "local.env.ts",
+      "prod.env.ts",
+      "README.md",
+    ]) {
+      expect(await pathExists(path.join(repoRoot, "envs", file))).toBe(true);
+    }
+  });
+
+  test("auto-discovers ./envs when --cwd is omitted and resolves --rebase from caller cwd", async () => {
+    const repoRoot = await mkdtemp(path.join(tmpdir(), "genenvs-auto-envs-"));
+    await mkdir(path.join(repoRoot, "node_modules/@atoc"), {
+      recursive: true,
+    });
+    await symlink(
+      process.cwd(),
+      path.join(repoRoot, "node_modules/@atoc/genenvs"),
+      "dir",
+    );
+
+    const init = await runCli(["init", "envs"], repoRoot);
+    expect(init.exitCode).toBe(0);
+
+    const check = await runCli(["check"], repoRoot);
+    expect(check.exitCode).toBe(0);
+    expect(check.stdout).toContain("Checked 3 environments");
+
+    const list = await runCli(["list"], repoRoot);
+    expect(list.exitCode).toBe(0);
+    expect(list.stdout).toContain("local");
+    expect(list.stdout).toContain("prod");
+
+    const genRoot = await runCli(
+      ["generate", "local", "--rebase", ".", "--flat"],
+      repoRoot,
+    );
+    expect(genRoot.exitCode).toBe(0);
+    expect(await pathExists(path.join(repoRoot, ".env"))).toBe(true);
+    expect(await pathExists(path.join(repoRoot, "envs/.env"))).toBe(false);
+
+    const execResult = await runCli(
+      [
+        "exec",
+        "local",
+        "--",
+        process.execPath,
+        "-e",
+        "console.log(process.env.DATABASE_PORT)",
+      ],
+      repoRoot,
+    );
+    expect(execResult.exitCode).toBe(0);
+    expect(execResult.stdout.trim()).toBe("5433");
+
+    // Root *.env.ts takes precedence over ./envs auto-discovery
+    await writeFile(
+      path.join(repoRoot, "root.env.ts"),
+      `
+import { makeConfig, makeEnv, type } from "@atoc/genenvs";
+const Schema = type({ marker: "string" });
+export const config = makeConfig(
+  makeEnv(Schema, { marker: "from-root" }),
+  { project: "rootapp", file: ".env", dirs: ["."], keys: [".marker"] },
+);
+`,
+    );
+
+    const rootList = await runCli(["list"], repoRoot);
+    expect(rootList.exitCode).toBe(0);
+    expect(rootList.stdout).toContain("rootapp");
+    expect(rootList.stdout).not.toContain("prod");
   });
 });

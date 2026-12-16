@@ -1,5 +1,5 @@
 import { watch } from "node:fs";
-import { lstat, readFile, stat } from "node:fs/promises";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { Glob } from "bun";
 import { printDiffContent, printUnifiedHunkDiff } from "./diff";
@@ -197,6 +197,7 @@ type CliOptions = {
   verify: boolean;
   watch: boolean;
   cwd: string;
+  cwdExplicit: boolean;
   noEnvComments: boolean;
   projects?: string[];
   rebase?: string;
@@ -1691,6 +1692,7 @@ async function watchAndGenerate(
   rawArgs: readonly string[],
   baseDir: string,
   callerCwd = baseDir,
+  rebaseBaseDir = baseDir,
 ): Promise<number> {
   const childArgs: string[] = [];
   for (let i = 0; i < rawArgs.length; i++) {
@@ -1701,6 +1703,18 @@ async function watchAndGenerate(
       continue;
     }
     if (arg.startsWith("--cwd=")) continue;
+    if (arg === "--rebase") {
+      childArgs.push(arg);
+      if (i + 1 < rawArgs.length) {
+        childArgs.push(path.resolve(rebaseBaseDir, rawArgs[++i]));
+      }
+      continue;
+    }
+    if (arg.startsWith("--rebase=")) {
+      const value = arg.slice("--rebase=".length);
+      childArgs.push(`--rebase=${path.resolve(rebaseBaseDir, value)}`);
+      continue;
+    }
     if (
       SECRET_VALUE_FLAGS.includes(arg as (typeof SECRET_VALUE_FLAGS)[number])
     ) {
@@ -1969,7 +1983,7 @@ Usage:
 
 Commands:
   Start & Discover:
-    init                   Initialize example environment files in ./env-examples
+    init [dir]             Initialize example environment files (default: ./env-examples; e.g. envs)
     import <file | name=file>...
                            Import existing .env files into base.env.ts and <env>.env.ts
     list                   List available projects and environments
@@ -1999,7 +2013,7 @@ Commands:
 
 Options:
   Global:
-    --cwd <path>           Directory containing *.env.ts modules (default: .)
+    --cwd <path>           Directory containing *.env.ts modules (default: ., auto-detects ./envs)
     --project <name>       Project name to filter (comma-separated or repeatable)
     -v, --version          Print version and exit
     -h, --help             Show this help message (or 'genenvs <command> --help')
@@ -2250,18 +2264,20 @@ Examples:
 `,
   init: `
 Usage:
-  genenvs init [options]
+  genenvs init [dir] [options]
 
-Scaffold a 4-file starter setup in <cwd>/env-examples/ (base.env.ts, local.env.ts,
-prod.env.ts, README.md). Fails safely without overwriting if files already exist.
+Scaffold a 4-file starter setup (base.env.ts, local.env.ts, prod.env.ts, README.md)
+in <cwd>/<dir> (default: ./env-examples; use "genenvs init envs" to scaffold ./envs).
+Fails safely without overwriting if files already exist.
 
 Options:
   --dry-run                Preview what would be created without writing files
-  --cwd <path>             Parent directory for env-examples/ (default: .)
+  --cwd <path>             Base directory for [dir] (default: .)
   -h, --help               Show help for init
 
 Examples:
   genenvs init
+  genenvs init envs
   genenvs init --dry-run
   genenvs init --cwd ./packages/api
 `,
@@ -2344,6 +2360,7 @@ function parseCliArgs(args: string[]): CliCommand {
     verify: false,
     watch: false,
     cwd: process.cwd(),
+    cwdExplicit: false,
     noEnvComments: false,
     projects,
     flat: false,
@@ -2428,6 +2445,7 @@ function parseCliArgs(args: string[]): CliCommand {
         break;
       case "--cwd":
         options.cwd = readOptionValue("--cwd requires a directory path");
+        options.cwdExplicit = true;
         break;
       case "--no-env-comments":
         options.noEnvComments = true;
@@ -2863,15 +2881,14 @@ function parseCliArgs(args: string[]): CliCommand {
         args: [],
       };
     case "init":
-      // require no args
-      if (parsedArgs.length !== 0) {
-        throw new Error("init command requires no arguments");
+      if (parsedArgs.length > 1) {
+        throw new Error("init command accepts at most one argument: [dir]");
       }
       return {
         name: "init",
         description: "Initialize example environment files",
         options,
-        args: [],
+        args: parsedArgs,
       };
     case "import":
       if (parsedArgs.length === 0) {
@@ -2926,6 +2943,38 @@ async function validateDirectory(dir: string): Promise<string> {
   }
 }
 
+const AUTO_DISCOVER_CWD_COMMANDS = new Set([
+  "generate",
+  "check",
+  "diff",
+  "explain",
+  "docs",
+  "secrets",
+  "manifest",
+  "kubernetes",
+  "exec",
+  "list",
+]);
+
+async function hasEnvModules(dir: string): Promise<boolean> {
+  try {
+    const entries = await readdir(dir);
+    return entries.some((entry) => entry.endsWith(".env.ts"));
+  } catch {
+    return false;
+  }
+}
+
+async function resolveAutoDiscoveredCwd(
+  callerCwd: string,
+): Promise<string | null> {
+  if (await hasEnvModules(callerCwd)) {
+    return null;
+  }
+  const envsDir = path.join(callerCwd, "envs");
+  return (await hasEnvModules(envsDir)) ? envsDir : null;
+}
+
 export async function runCli() {
   try {
     const args = process.argv.slice(2);
@@ -2936,10 +2985,22 @@ export async function runCli() {
 
     const command = parseCliArgs(args);
     const callerCwd = process.cwd();
+    let autoDiscoveredCwd = false;
+    if (
+      !command.options.cwdExplicit &&
+      AUTO_DISCOVER_CWD_COMMANDS.has(command.name)
+    ) {
+      const discoveredDir = await resolveAutoDiscoveredCwd(callerCwd);
+      if (discoveredDir) {
+        autoDiscoveredCwd = true;
+        command.options.cwd = discoveredDir;
+      }
+    }
     const moduleCwd =
       command.options.cwd !== callerCwd
         ? path.resolve(callerCwd, command.options.cwd)
         : callerCwd;
+    const rebaseBaseDir = autoDiscoveredCwd ? callerCwd : moduleCwd;
 
     // Validate and change directory if --cwd is specified (import resolves/creates cwd itself)
     if (command.name !== "import" && command.options.cwd !== callerCwd) {
@@ -2997,7 +3058,7 @@ export async function runCli() {
       command.options.rebase
     ) {
       // get absolute path
-      const rebaseDir = path.resolve(command.options.rebase);
+      const rebaseDir = path.resolve(rebaseBaseDir, command.options.rebase);
 
       // Reject existing files, but let generation create directories only after
       // the complete export plan has passed validation.
@@ -3032,6 +3093,7 @@ export async function runCli() {
             args,
             process.cwd(),
             callerCwd,
+            rebaseBaseDir,
           );
         } else {
           const baseDir = command.options.rebase ?? process.cwd();
@@ -3137,7 +3199,11 @@ export async function runCli() {
         await printProjects(process.cwd());
         break;
       case "init":
-        await runInit(command.options.cwd, command.options.dryRun);
+        await runInit(
+          command.options.cwd,
+          command.options.dryRun,
+          command.args[0],
+        );
         break;
       case "import":
         await runImport({

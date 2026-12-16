@@ -6,7 +6,7 @@ Every `genenvs` command and flag, organized in typical workflow order: scaffoldi
 
 | Stage | Commands |
 | --- | --- |
-| [1. Start & Discover](#1-start--discover) | [`init`](#genenvs-init) · [`import`](#genenvs-import-file--namefile) · [`list`](#genenvs-list) |
+| [1. Start & Discover](#1-start--discover) | [`init`](#genenvs-init-dir) · [`import`](#genenvs-import-file--namefile) · [`list`](#genenvs-list) |
 | [2. Validate & Inspect](#2-validate--inspect) | [`check`](#genenvs-check) · [`diff`](#genenvs-diff) · [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) · [`explain`](#genenvs-explain-env-key) · [`docs`](#genenvs-docs-env) |
 | [3. Generate & Run](#3-generate--run) | [`generate`](#genenvs-generate-env) · [`exec`](#genenvs-exec-env----command) |
 | [4. Secrets & Delivery](#4-secrets--delivery) | [`secrets`](#genenvs-secrets-env) · [`manifest`](#genenvs-manifest-env) · [`kubernetes`](#genenvs-kubernetes-env) |
@@ -18,7 +18,8 @@ Jump to: [Global Options](#conventions--global-options) · [Options Index](#opti
 ## Conventions & Global Options
 
 - **Syntax:** Options with values accept both `--flag value` and `--flag=value`.
-- **Module discovery:** `genenvs` looks for `<env>.env.ts` in `--cwd` (default: current directory `.`). `base.env.ts` is reserved for shared schemas/defaults (it must still `export const config` so `genenvs check` can validate it).
+- **Module discovery:** When `--cwd` is omitted and the current directory has no `*.env.ts` files, `genenvs` automatically checks `./envs` and uses it if `./envs/*.env.ts` exists. `base.env.ts` is reserved for shared schemas/defaults (it must still `export const config` so `genenvs check` can validate it).
+- **`--rebase` base path:** When `./envs` is auto-discovered, `--rebase` resolves relative to your current directory (so `--rebase . --flat` writes to the repo root). When `--cwd <dir>` is passed explicitly, `--rebase` resolves relative to `--cwd`.
 
 | Exit Code | Meaning |
 | --- | --- |
@@ -28,7 +29,7 @@ Jump to: [Global Options](#conventions--global-options) · [Options Index](#opti
 
 | Flag | Applies To | Description |
 | --- | --- | --- |
-| `--cwd <path>` | All commands | Directory containing `*.env.ts` modules (default: `.`) |
+| `--cwd <path>` | All commands | Directory containing `*.env.ts` modules (default: `.`, auto-detects `./envs`) |
 | `--project <name>` | All except `init`, `list` | Filter to project(s); comma-separated or repeatable (`import` accepts 1 project; rejected on `docs --format json-schema`) |
 | `-v`, `--version` / `version` | Top-level | Print CLI version and exit |
 | `-h`, `--help` / `help [command]` | Top-level / per-command | Show global usage or help for a specific command (`genenvs <command> --help`) |
@@ -37,9 +38,9 @@ Jump to: [Global Options](#conventions--global-options) · [Options Index](#opti
 
 ## 1. Start & Discover
 
-### `genenvs init`
+### `genenvs init [dir]`
 
-**When to use it:** You are starting from scratch and want a working 4-file example setup (`env-examples/base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`).
+**When to use it:** You are starting from scratch and want a working 4-file example setup (`base.env.ts`, `local.env.ts`, `prod.env.ts`, `README.md`). Pass `[dir]` to choose the target folder (defaults to `env-examples`; pass `envs` to scaffold directly into `./envs`, which is auto-discovered without `--cwd`).
 
 - **Flags:** `--dry-run`, `--cwd <path>`
 
@@ -47,12 +48,25 @@ Jump to: [Global Options](#conventions--global-options) · [Options Index](#opti
 # Preview what will be created without writing anything
 bunx genenvs init --dry-run
 
-# Create ./env-examples/ (fails safely without overwriting if files already exist)
+# Create ./envs/ directly (auto-discovered by check/diff/generate/exec without --cwd)
+bunx genenvs init envs
+
+# Or create ./env-examples/ (fails safely without overwriting if files already exist)
 bunx genenvs init
 
 # Validate and preview the scaffolded example right away
 bunx genenvs check --cwd env-examples
 bunx genenvs generate local --cwd env-examples --dry-run
+```
+
+Sample `genenvs init --dry-run` output:
+
+```text
+Would create genenvs examples in: /path/to/project/env-examples
+  base.env.ts
+  local.env.ts
+  prod.env.ts
+  README.md
 ```
 
 Sample `genenvs init` output:
@@ -566,7 +580,7 @@ See [Delivery Adapters](./delivery-adapters.md#2-kubernetes-genenvs-kubernetes) 
 | --- | --- | --- |
 | `--all` | [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Check every `<env>.env.ts` against disk (skips `base.env.ts` and `*.override.env.ts`) |
 | `--allow-plaintext-secrets` | [`generate`](#genenvs-generate-env), [`manifest`](#genenvs-manifest-env), [`kubernetes`](#genenvs-kubernetes-env), [`exec`](#genenvs-exec-env----command) | Permit `secret: true` fields in rendered or delivered output |
-| `--cwd <path>` | All commands | Directory containing `*.env.ts` modules (default: `.`) |
+| `--cwd <path>` | All commands | Directory containing `*.env.ts` modules (default: `.`, auto-detects `./envs`) |
 | `--disk` | [`diff`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Compare rendered files against previously generated files on disk |
 | `--dry-run` | [`generate`](#genenvs-generate-env), [`init`](#genenvs-init), [`import`](#genenvs-import-file--namefile) | Preview rendered or scaffolded files without writing to disk |
 | `--extract-secrets-yaml <path\|->` | [`import`](#genenvs-import-file--namefile) | Emit detected secrets as `0600` YAML or stdout (`-`) during single-file `import` |
