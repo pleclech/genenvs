@@ -107,6 +107,7 @@ export const prodEnv = makeEnv(AppSchema, baseEnv, {
   env: "production",
   debug: false,           // Never debug in production
   database: {
+    // Use getEnvVar() for immediate reads in overrides (envVar without "get" is for lazy schema .default() thunks in base.env.ts)
     host: getEnvVar("DB_HOST", "prod-db.example.com"),  // External DB host
     port: 5432,                                          // Standard production port
     name: getEnvVar("DB_NAME", "myapp_prod"),           // Production database

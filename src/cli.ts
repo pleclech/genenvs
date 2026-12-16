@@ -1,5 +1,5 @@
 import { watch } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { lstat, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { Glob } from "bun";
 import { printDiffContent, printUnifiedHunkDiff } from "./diff";
@@ -570,6 +570,7 @@ async function executeWithEnvironment(
   baseDir: string,
   projects: readonly string[] | undefined,
   allowPlaintextSecrets: boolean,
+  execCwd = baseDir,
 ): Promise<number> {
   const variablesByProject = await renderEnvironmentVariables(
     envName,
@@ -593,7 +594,7 @@ async function executeWithEnvironment(
   }
 
   const child = Bun.spawn([...command], {
-    cwd: baseDir,
+    cwd: execCwd,
     env: childEnv,
     stdin: "inherit",
     stdout: "inherit",
@@ -1445,15 +1446,58 @@ async function printEnvironmentDocs(
   }
 }
 
+const SECRET_VALUE_FLAGS = [
+  "--secrets-json",
+  "--secrets-yaml",
+  "--secrets-env",
+] as const;
+
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await lstat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveSecretsFilePath(
+  source: string,
+  callerCwd: string,
+  moduleCwd: string,
+): Promise<string> {
+  if (path.isAbsolute(source)) {
+    return source;
+  }
+  const fromCaller = path.resolve(callerCwd, source);
+  if (await pathExists(fromCaller)) {
+    return fromCaller;
+  }
+  if (callerCwd !== moduleCwd) {
+    const fromModule = path.resolve(moduleCwd, source);
+    if (await pathExists(fromModule)) {
+      return fromModule;
+    }
+  }
+  return fromCaller;
+}
+
 async function loadSecretsInput(
   kind: "json" | "yaml" | "env",
   source: string,
+  callerCwd = process.cwd(),
+  moduleCwd = callerCwd,
 ): Promise<Map<string, string>> {
   let rawText: string;
   if (source === "-") {
     rawText = await new Response(Bun.stdin.stream()).text();
   } else {
-    rawText = await readFile(path.resolve(source), "utf8");
+    const resolvedPath = await resolveSecretsFilePath(
+      source,
+      callerCwd,
+      moduleCwd,
+    );
+    rawText = await readFile(resolvedPath, "utf8");
   }
   if (rawText.startsWith("\uFEFF")) {
     rawText = rawText.slice(1);
@@ -1646,6 +1690,7 @@ async function printEnvironmentSecrets(
 async function watchAndGenerate(
   rawArgs: readonly string[],
   baseDir: string,
+  callerCwd = baseDir,
 ): Promise<number> {
   const childArgs: string[] = [];
   for (let i = 0; i < rawArgs.length; i++) {
@@ -1656,6 +1701,32 @@ async function watchAndGenerate(
       continue;
     }
     if (arg.startsWith("--cwd=")) continue;
+    if (
+      SECRET_VALUE_FLAGS.includes(arg as (typeof SECRET_VALUE_FLAGS)[number])
+    ) {
+      childArgs.push(arg);
+      if (i + 1 < rawArgs.length) {
+        const value = rawArgs[++i];
+        childArgs.push(
+          value === "-"
+            ? value
+            : await resolveSecretsFilePath(value, callerCwd, baseDir),
+        );
+      }
+      continue;
+    }
+    const secretEqFlag = SECRET_VALUE_FLAGS.find((flag) =>
+      arg.startsWith(`${flag}=`),
+    );
+    if (secretEqFlag) {
+      const value = arg.slice(secretEqFlag.length + 1);
+      const resolvedValue =
+        value === "-"
+          ? value
+          : await resolveSecretsFilePath(value, callerCwd, baseDir);
+      childArgs.push(`${secretEqFlag}=${resolvedValue}`);
+      continue;
+    }
     childArgs.push(arg);
   }
   const hasExternalScript = Boolean(
@@ -2864,9 +2935,14 @@ export async function runCli() {
     }
 
     const command = parseCliArgs(args);
+    const callerCwd = process.cwd();
+    const moduleCwd =
+      command.options.cwd !== callerCwd
+        ? path.resolve(callerCwd, command.options.cwd)
+        : callerCwd;
 
-    // Validate and change directory if --cwd is specified
-    if (command.options.cwd !== process.cwd()) {
+    // Validate and change directory if --cwd is specified (import resolves/creates cwd itself)
+    if (command.name !== "import" && command.options.cwd !== callerCwd) {
       const targetDir = await validateDirectory(command.options.cwd);
       process.chdir(targetDir);
       command.options.cwd = targetDir;
@@ -2877,11 +2953,7 @@ export async function runCli() {
         command.name !== "secrets" &&
         command.name !== "manifest" &&
         command.name !== "kubernetes" &&
-        command.name !== "exec" &&
-        !(
-          command.name === "import" &&
-          command.options.extractSecretsYaml === "-"
-        )
+        command.name !== "exec"
       ) {
         console.log(`Changed working directory to: ${targetDir}`);
       }
@@ -2890,15 +2962,30 @@ export async function runCli() {
     if (!command.options.watch) {
       if (command.options.secretsJson !== undefined) {
         setSecretOverrides(
-          await loadSecretsInput("json", command.options.secretsJson),
+          await loadSecretsInput(
+            "json",
+            command.options.secretsJson,
+            callerCwd,
+            moduleCwd,
+          ),
         );
       } else if (command.options.secretsYaml !== undefined) {
         setSecretOverrides(
-          await loadSecretsInput("yaml", command.options.secretsYaml),
+          await loadSecretsInput(
+            "yaml",
+            command.options.secretsYaml,
+            callerCwd,
+            moduleCwd,
+          ),
         );
       } else if (command.options.secretsEnv !== undefined) {
         setSecretOverrides(
-          await loadSecretsInput("env", command.options.secretsEnv),
+          await loadSecretsInput(
+            "env",
+            command.options.secretsEnv,
+            callerCwd,
+            moduleCwd,
+          ),
         );
       }
     }
@@ -2941,7 +3028,11 @@ export async function runCli() {
         break;
       case "generate":
         if (command.options.watch) {
-          process.exitCode = await watchAndGenerate(args, process.cwd());
+          process.exitCode = await watchAndGenerate(
+            args,
+            process.cwd(),
+            callerCwd,
+          );
         } else {
           const baseDir = command.options.rebase ?? process.cwd();
           await generateEnvByName({
@@ -3039,6 +3130,7 @@ export async function runCli() {
           process.cwd(),
           command.options.projects,
           command.options.allowPlaintextSecrets,
+          callerCwd,
         );
         break;
       case "list":
@@ -3050,7 +3142,8 @@ export async function runCli() {
       case "import":
         await runImport({
           inputs: command.args,
-          cwd: process.cwd(),
+          cwd: moduleCwd,
+          inputBaseDir: callerCwd,
           dryRun: command.options.dryRun,
           project: command.options.projects?.[0],
           extractSecretsYaml: command.options.extractSecretsYaml,

@@ -189,6 +189,7 @@ When ready for your own project, rename `env-examples/` to `envs/`, customize `b
 > - Name environment files `<env>.env.ts` (each must `export const config`). `base.env.ts` holds shared schemas/defaults (skipped by `list` and `diff --all --disk`, and validated by `check`, which requires `export const config`). `env: "string"` in examples is an optional naming convention, not required by `makeConfig`.
 > - Pass `{}` for nested objects whose fields all have defaults (e.g., `database: {}`). Omitting `{}` causes ArkType to fail with a missing-key error instead of filling nested defaults.
 > - `keys` uses leading-dot schema paths (e.g., `keys: [".database"]`); only paths listed in `keys` are emitted. `genenvs exec` and `genenvs kubernetes` only read `file: ".env"` targets; `genenvs generate` writes `.env`, `.yaml`/`.yml`, `.toml`, and `.js`/`.ts`.
+> - `dirs` resolves relative to `--cwd` (e.g., `dirs: ["./api"]` with `--cwd envs` writes to `envs/api/`), and `..` traversal is disallowed in `dirs`. To write generated files at the repo root or another folder outside `envs/`, pass `--rebase .. --flat` (or `--rebase <dir>`).
 
 ### Option B: Import existing `.env` files (`import`)
 

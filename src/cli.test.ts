@@ -3,6 +3,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   stat,
   symlink,
   writeFile,
@@ -2972,6 +2973,140 @@ export const config = makeConfig(
       "utf8",
     );
     expect(prodContent).toContain("getEnvVar(");
+    expect(prodContent).toContain("lazy schema .default() thunks");
     expect(prodContent).not.toContain("envVar(");
+  });
+
+  test("import resolves caller-relative inputs, creates missing --cwd dir, and extracts secrets relative to caller cwd", async () => {
+    const repoRoot = await mkdtemp(path.join(tmpdir(), "genenvs-import-cwd-"));
+    await mkdir(path.join(repoRoot, "node_modules/@atoc"), {
+      recursive: true,
+    });
+    await symlink(
+      PACKAGE_DIR,
+      path.join(repoRoot, "node_modules/@atoc/genenvs"),
+      "dir",
+    );
+    await symlink(
+      path.join(PACKAGE_DIR, "node_modules/arktype"),
+      path.join(repoRoot, "node_modules/arktype"),
+      "dir",
+    );
+
+    await writeFile(
+      path.join(repoRoot, ".env"),
+      "HOST=localhost\nPORT=3000\nAPI_TOKEN=local-secret-value\n",
+    );
+
+    const dryRun = await runCli(
+      [
+        "import",
+        ".env",
+        "--cwd",
+        "envs",
+        "--extract-secrets-yaml",
+        ".secrets.local.yaml",
+        "--dry-run",
+      ],
+      repoRoot,
+    );
+    expect(dryRun.exitCode).toBe(0);
+    expect(dryRun.stdout).toContain("Would create");
+    expect(await pathExists(path.join(repoRoot, "envs"))).toBe(false);
+    expect(await pathExists(path.join(repoRoot, ".secrets.local.yaml"))).toBe(
+      false,
+    );
+
+    const imported = await runCli(
+      [
+        "import",
+        ".env",
+        "--cwd",
+        "envs",
+        "--extract-secrets-yaml",
+        ".secrets.local.yaml",
+      ],
+      repoRoot,
+    );
+    expect(imported.exitCode).toBe(0);
+    expect(await pathExists(path.join(repoRoot, "envs/base.env.ts"))).toBe(
+      true,
+    );
+    expect(await pathExists(path.join(repoRoot, "envs/local.env.ts"))).toBe(
+      true,
+    );
+    expect(await pathExists(path.join(repoRoot, ".secrets.local.yaml"))).toBe(
+      true,
+    );
+    expect(
+      await pathExists(path.join(repoRoot, "envs/.secrets.local.yaml")),
+    ).toBe(false);
+
+    const extractedYaml = await readFile(
+      path.join(repoRoot, ".secrets.local.yaml"),
+      "utf8",
+    );
+    expect(Bun.YAML.parse(extractedYaml)).toEqual({
+      API_TOKEN: "local-secret-value",
+    });
+
+    const checked = await runCli(["check", "--cwd", "envs"], repoRoot);
+    expect(checked.exitCode).toBe(0);
+  });
+
+  test("exec resolves --secrets-yaml from caller cwd and runs child process in caller cwd when --cwd is used", async () => {
+    const repoRoot = await mkdtemp(path.join(tmpdir(), "genenvs-exec-cwd-"));
+    const envsDir = path.join(repoRoot, "envs");
+    await mkdir(envsDir, { recursive: true });
+    const packageUrl = pathToFileURL(CLI_ENTRY).href;
+
+    await writeFile(
+      path.join(envsDir, "prod.env.ts"),
+      `
+import { makeConfig, makeEnv, secretEnv, type } from ${JSON.stringify(packageUrl)};
+const Schema = type({
+  host: "string",
+  dbPass: secretEnv("DB_PASS", "Database password"),
+});
+export const config = makeConfig(
+  makeEnv(Schema, { host: "10.0.1.10" }),
+  { project: "api", file: ".env", dirs: ["api"], keys: [".host", ".dbPass"] },
+);
+`,
+    );
+
+    await writeFile(
+      path.join(repoRoot, ".secrets.prod.yaml"),
+      "DB_PASS: caller-root-secret\n",
+    );
+
+    const execResult = await runCli(
+      [
+        "exec",
+        "prod",
+        "--cwd",
+        "envs",
+        "--secrets-yaml",
+        ".secrets.prod.yaml",
+        "--allow-plaintext-secrets",
+        "--",
+        process.execPath,
+        "-e",
+        "console.log(JSON.stringify({ cwd: process.cwd(), host: process.env.HOST, dbPass: process.env.DBPASS }))",
+      ],
+      repoRoot,
+      { DB_PASS: undefined },
+    );
+
+    expect(execResult.exitCode).toBe(0);
+    expect(execResult.stderr).toBe("");
+    const parsed = JSON.parse(execResult.stdout.trim()) as {
+      cwd: string;
+      host: string;
+      dbPass: string;
+    };
+    expect(await realpath(parsed.cwd)).toBe(await realpath(repoRoot));
+    expect(parsed.host).toBe("10.0.1.10");
+    expect(parsed.dbPass).toBe("caller-root-secret");
   });
 });

@@ -11,6 +11,7 @@ export type ParsedDotEnvEntry = {
 export type ImportOptions = Readonly<{
   inputs: readonly string[];
   cwd: string;
+  inputBaseDir?: string;
   dryRun: boolean;
   project?: string;
   packageImport?: string;
@@ -277,17 +278,56 @@ async function pathExists(filePath: string): Promise<boolean> {
   }
 }
 
+async function resolveInputPath(
+  filePath: string,
+  inputBaseDir: string,
+  cwd: string,
+): Promise<string> {
+  if (path.isAbsolute(filePath)) {
+    return filePath;
+  }
+  const fromCaller = path.resolve(inputBaseDir, filePath);
+  if (await pathExists(fromCaller)) {
+    return fromCaller;
+  }
+  if (inputBaseDir !== cwd) {
+    const fromCwd = path.resolve(cwd, filePath);
+    if (await pathExists(fromCwd)) {
+      return fromCwd;
+    }
+  }
+  return fromCaller;
+}
+
+async function validateImportTargetDir(cwd: string): Promise<void> {
+  try {
+    const targetStat = await lstat(cwd);
+    if (targetStat.isSymbolicLink()) {
+      throw new Error(`Cannot import: ${cwd} must not be a symbolic link`);
+    }
+    if (!targetStat.isDirectory()) {
+      throw new Error(`Cannot import: ${cwd} is not a directory`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
 async function parseInputSpec(
   spec: string,
+  inputBaseDir: string,
   cwd: string,
 ): Promise<{ envName: string; filePath: string }> {
   const eqIndex = spec.indexOf("=");
   const envPrefix = eqIndex > 0 ? spec.slice(0, eqIndex) : "";
+  const literalExists =
+    (await pathExists(path.resolve(inputBaseDir, spec))) ||
+    (inputBaseDir !== cwd && (await pathExists(path.resolve(cwd, spec))));
   if (
     eqIndex > 0 &&
     !envPrefix.includes("/") &&
     !envPrefix.includes("\\") &&
-    !(await pathExists(path.resolve(cwd, spec)))
+    !literalExists
   ) {
     const filePath = spec.slice(eqIndex + 1);
     if (!filePath) {
@@ -305,6 +345,7 @@ export async function runImport(options: ImportOptions): Promise<void> {
   const {
     inputs,
     cwd,
+    inputBaseDir = cwd,
     dryRun,
     project,
     packageImport = "@atoc/genenvs",
@@ -325,6 +366,8 @@ export async function runImport(options: ImportOptions): Promise<void> {
     );
   }
 
+  await validateImportTargetDir(cwd);
+
   const parsedInputs: Array<{
     envName: string;
     filePath: string;
@@ -333,13 +376,13 @@ export async function runImport(options: ImportOptions): Promise<void> {
   const seenEnvNames = new Set<string>();
 
   for (const spec of inputs) {
-    const { envName, filePath } = await parseInputSpec(spec, cwd);
+    const { envName, filePath } = await parseInputSpec(spec, inputBaseDir, cwd);
     if (seenEnvNames.has(envName)) {
       throw new Error(`duplicate imported environment name <${envName}>`);
     }
     seenEnvNames.add(envName);
 
-    const absPath = path.resolve(cwd, filePath);
+    const absPath = await resolveInputPath(filePath, inputBaseDir, cwd);
     const rawContent = await Bun.file(absPath).text();
     const parsedList = parseDotEnv(rawContent);
     const entryMap = new Map<string, ParsedDotEnvEntry>();
@@ -492,7 +535,7 @@ export const config = baseConfig.withEnv(${envVarIdent});
 
   const secretOutPath =
     extractSecretsYaml !== undefined && extractSecretsYaml !== "-"
-      ? path.resolve(cwd, extractSecretsYaml)
+      ? path.resolve(inputBaseDir, extractSecretsYaml)
       : undefined;
 
   if (secretOutPath) {
@@ -536,6 +579,7 @@ export const config = baseConfig.withEnv(${envVarIdent});
     return;
   }
 
+  await mkdir(cwd, { recursive: true });
   for (const file of outputFiles) {
     await Bun.write(file.path, file.content);
     logStatus(`Created: ${file.path}`);
