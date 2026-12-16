@@ -53,15 +53,15 @@ export const config = makeConfig(
 );
 ```
 
-Validate schemas, inspect diffs, and generate `.env.example` docs **without** any secret values set:
+Validate schemas, inspect diffs, and generate `.env.example` docs **without** any secret values set (`./envs` is auto-discovered without `--cwd`; pass `--cwd <dir>` only for custom locations):
 
 ```bash
-bunx genenvs check --cwd envs
-bunx genenvs docs prod --cwd envs --format env-example
+bunx genenvs check
+bunx genenvs docs prod --format env-example
 
 # Optional once you also have local.env.ts or previously generated files on disk:
-bunx genenvs diff local prod --cwd envs
-bunx genenvs diff prod --disk --cwd envs
+bunx genenvs diff local prod
+bunx genenvs diff prod --disk
 ```
 
 Example `genenvs check` output:
@@ -106,7 +106,7 @@ You do **not** need `sops` or any extra encryption tool to start using `secretEn
 ```bash
 # Quick local test (use CI secret injection or Option B for prod)
 DB_PASS="local-dev-pass" API_KEY="tok_local_123" \
-  bunx genenvs exec local --cwd envs --project api --allow-plaintext-secrets -- bun run start
+  bunx genenvs exec local --project api --allow-plaintext-secrets -- bun run start
 ```
 
 ### Option B: In-memory file or stdin (`--secrets-yaml`, `--secrets-json`, `--secrets-env`)
@@ -121,9 +121,9 @@ API_KEY: tok_local_123
 
 ```bash
 # From a local gitignored YAML, JSON, or .env file (run from repo root)
-bunx genenvs exec local --cwd envs --secrets-yaml .secrets.local.yaml --allow-plaintext-secrets -- bun run start
-bunx genenvs generate prod --cwd envs --secrets-json /run/secrets/prod.json --allow-plaintext-secrets
-bunx genenvs secrets prod --cwd envs --secrets-env .secrets.prod.env --verify
+bunx genenvs exec local --secrets-yaml .secrets.local.yaml --allow-plaintext-secrets -- bun run start
+bunx genenvs generate prod --secrets-json /run/secrets/prod.json --allow-plaintext-secrets
+bunx genenvs secrets prod --secrets-env .secrets.prod.env --verify
 ```
 
 All three flags accept `-` to read from stdin in memory (see [Section 4](#4-password-managers--cloud-secret-stores) for piping from secret managers).
@@ -206,7 +206,7 @@ bunx genenvs import prod=.env.prod --cwd envs --extract-secrets-yaml - \
   | (cd envs && sops -e --input-type yaml --output-type yaml /dev/stdin > secrets.prod.enc.yaml)
 
 # Quick sanity check that decryption and required keys match before proceeding:
-sops -d envs/secrets.prod.enc.yaml | bunx genenvs secrets prod --cwd envs --secrets-yaml - --verify
+sops -d envs/secrets.prod.enc.yaml | bunx genenvs secrets prod --secrets-yaml - --verify
 ```
 
 ### 3.4 Decrypt in Memory Only When Deploying
@@ -217,23 +217,23 @@ Use `sops exec-env` (or `sops -d ... | genenvs ... --secrets-yaml -`) so decrypt
 
 ```bash
 # 1. Verify decryption and check that every required secret exists (prints only ✓/✗, never values)
-sops -d envs/secrets.prod.enc.yaml | bunx genenvs secrets prod --cwd envs --secrets-yaml - --verify
+sops -d envs/secrets.prod.enc.yaml | bunx genenvs secrets prod --secrets-yaml - --verify
 
 # 2. Run process with secrets in RAM only
-sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs exec prod --cwd envs --project api --allow-plaintext-secrets -- bun run start'
+sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs exec prod --project api --allow-plaintext-secrets -- bun run start'
 
 # Or pipe decrypted YAML / dotenv directly into genenvs over stdin
 sops -d envs/secrets.prod.enc.yaml \
-  | bunx genenvs exec prod --cwd envs --secrets-yaml - --allow-plaintext-secrets -- bun run start
+  | bunx genenvs exec prod --secrets-yaml - --allow-plaintext-secrets -- bun run start
 # (--output-type dotenv also converts secrets.prod.enc.yaml on the fly)
 sops -d --output-type dotenv envs/secrets.prod.enc.yaml \
-  | bunx genenvs exec prod --cwd envs --secrets-env - --allow-plaintext-secrets -- bun run start
+  | bunx genenvs exec prod --secrets-env - --allow-plaintext-secrets -- bun run start
 ```
 
 **Write generated files locally** when your runtime requires `.env`/config files on disk (for Kubernetes `kubeseal` GitOps workflows, see [Delivery Adapters: Sealed Secrets](./delivery-adapters.md#pattern-b-gitops-with-sealed-secrets-kubeseal)):
 
 ```bash
-sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs generate prod --cwd envs --allow-plaintext-secrets'
+sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs generate prod --allow-plaintext-secrets'
 ```
 
 > [!WARNING]
@@ -275,11 +275,11 @@ Because `--secrets-json -`, `--secrets-yaml -`, and `--secrets-env -` read decry
 ```bash
 # Vault: requires VAULT_ADDR and VAULT_TOKEN (plus jq to extract .data.data)
 vault kv get -format=json secret/prod/api | jq -c .data.data \
-  | bunx genenvs exec prod --cwd envs --secrets-json - --allow-plaintext-secrets -- bun run start
+  | bunx genenvs exec prod --secrets-json - --allow-plaintext-secrets -- bun run start
 
 # AWS: requires AWS credentials / IAM role (assumes a flat JSON object string)
 aws secretsmanager get-secret-value --secret-id prod/api --query SecretString --output text \
-  | bunx genenvs exec prod --cwd envs --secrets-json - --allow-plaintext-secrets -- bun run start
+  | bunx genenvs exec prod --secrets-json - --allow-plaintext-secrets -- bun run start
 ```
 
 ### 1Password (`op`) & Bitwarden (`bw`)
@@ -293,11 +293,11 @@ API_KEY=op://ProdVault/Upstream/api_key
 ```bash
 # 1Password: requires an active CLI session (`op signin`)
 op inject -i secrets.prod.tpl \
-  | bunx genenvs exec prod --cwd envs --secrets-env - --allow-plaintext-secrets -- bun run start
+  | bunx genenvs exec prod --secrets-env - --allow-plaintext-secrets -- bun run start
 
 # Bitwarden: requires an unlocked session (`BW_SESSION`); note stores flat KEY: value YAML pairs
 bw get notes "prod-api-secrets" \
-  | bunx genenvs exec prod --cwd envs --secrets-yaml - --allow-plaintext-secrets -- bun run start
+  | bunx genenvs exec prod --secrets-yaml - --allow-plaintext-secrets -- bun run start
 ```
 
 ### KeePassXC (`keepassxc-cli`)
@@ -310,20 +310,20 @@ If a team prefers GUI or hardware-key secret management for local development:
 ```bash
 # In-memory runtime injection
 keepassxc-cli show -a Notes -q vault.kdbx 'MyApp/local' \
-  | bunx genenvs exec local --cwd envs --secrets-yaml - --allow-plaintext-secrets -- bun run start
+  | bunx genenvs exec local --secrets-yaml - --allow-plaintext-secrets -- bun run start
 
 # Or generate local files / verify all required secrets exist
 keepassxc-cli show -a Notes -q vault.kdbx 'MyApp/local' \
-  | bunx genenvs generate local --cwd envs --secrets-yaml - --allow-plaintext-secrets
+  | bunx genenvs generate local --secrets-yaml - --allow-plaintext-secrets
 keepassxc-cli show -a Notes -q vault.kdbx 'MyApp/prod' \
-  | bunx genenvs secrets prod --cwd envs --secrets-yaml - --verify
+  | bunx genenvs secrets prod --secrets-yaml - --verify
 ```
 
 For a single secret field, pass it via `process.env` directly:
 
 ```bash
 DB_PASS="$(keepassxc-cli show -a Password -q vault.kdbx 'MyApp/DB')" \
-  bunx genenvs exec local --cwd envs --allow-plaintext-secrets -- bun run start
+  bunx genenvs exec local --allow-plaintext-secrets -- bun run start
 ```
 
 [↑ Back to top](#managing-secrets)
@@ -361,8 +361,8 @@ export const config = localConfig.withEnv(myEnv);
 ```json
 {
   "scripts": {
-    "dev": "bunx genenvs exec ${GENENVS_ENV:-local} --cwd envs --allow-plaintext-secrets -- bun run start",
-    "dev:sops": "sops -d envs/secrets.local.enc.yaml | bunx genenvs exec ${GENENVS_ENV:-local} --cwd envs --secrets-yaml - --allow-plaintext-secrets -- bun run start"
+    "dev": "bunx genenvs exec ${GENENVS_ENV:-local} --allow-plaintext-secrets -- bun run start",
+    "dev:sops": "sops -d envs/secrets.local.enc.yaml | bunx genenvs exec ${GENENVS_ENV:-local} --secrets-yaml - --allow-plaintext-secrets -- bun run start"
   }
 }
 ```

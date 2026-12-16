@@ -19,11 +19,11 @@ Injects all `.env` variables from the selected `--project` directly into any chi
 
 ```bash
 sops exec-env envs/secrets.prod.enc.yaml \
-  'bunx genenvs exec prod --cwd envs --project api --allow-plaintext-secrets -- node dist/server.js'
+  'bunx genenvs exec prod --project api --allow-plaintext-secrets -- node dist/server.js'
 
 # Or with the standalone genenvs binary wrapping a Go/Rust/Python service (no Bun needed on the host)
 sops -d envs/secrets.prod.enc.yaml \
-  | genenvs exec prod --cwd envs --project api --secrets-yaml - --allow-plaintext-secrets -- ./my-go-server
+  | genenvs exec prod --project api --secrets-yaml - --allow-plaintext-secrets -- ./my-go-server
 ```
 
 - Only injects variables from `.env` targets in `<env>.env.ts` (for apps reading YAML/TOML config files instead of env vars, use `generate` or `kubernetes`).
@@ -75,7 +75,7 @@ Store `/run/myapp/secrets.prod.yaml` in RAM-backed `tmpfs` with `0600` permissio
   env:
     DB_PASS: ${{ secrets.PROD_DB_PASS }}
     API_KEY: ${{ secrets.PROD_API_KEY }}
-  run: bunx genenvs exec prod --cwd envs --project api --allow-plaintext-secrets -- bun run db:migrate
+  run: bunx genenvs exec prod --project api --allow-plaintext-secrets -- bun run db:migrate
 ```
 
 [↑ Back to top](#delivery-adapters)
@@ -98,7 +98,7 @@ Store `/run/myapp/secrets.prod.yaml` in RAM-backed `tmpfs` with `0600` permissio
 In GitOps clusters using [External Secrets Operator](https://external-secrets.io/) (or Vault / Secret Store CSI), keep secret values out of your config pipeline entirely. Use `--only gitops` to emit a `ConfigMap` and a matching `ExternalSecret` together from your schema's `secretEnv(...)` metadata (or split them with `--only configmap` and `--only external-secret`), with **no decryption keys** or `--allow-plaintext-secrets` needed. Customize store references with `--secret-store`, `--secret-store-kind`, and optional `--remote-key-prefix` (defaults to `<env>/<project>`):
 
 ```bash
-bunx genenvs kubernetes prod --cwd envs --project api --only gitops \
+bunx genenvs kubernetes prod --project api --only gitops \
   --namespace prod --secret-store vault-backend --remote-key-prefix prod/api
 ```
 
@@ -138,11 +138,11 @@ spec:
 Split `ConfigMap` and `Secret` generation so `ConfigMap` never sees secrets and `Secret` pipes directly into [`kubeseal`](https://github.com/bitnami-labs/sealed-secrets) (Bitnami Sealed Secrets CLI) in memory without touching disk:
 
 ```bash
-bunx genenvs kubernetes prod --cwd envs --project api --only configmap --namespace prod \
+bunx genenvs kubernetes prod --project api --only configmap --namespace prod \
   > gitops/apps/api/configmap.yaml
 
 sops exec-env envs/secrets.prod.enc.yaml \
-  'bunx genenvs kubernetes prod --cwd envs --project api --only secret --namespace prod --allow-plaintext-secrets | kubeseal --format yaml > gitops/apps/api/sealed-secret.yaml'
+  'bunx genenvs kubernetes prod --project api --only secret --namespace prod --allow-plaintext-secrets | kubeseal --format yaml > gitops/apps/api/sealed-secret.yaml'
 ```
 
 Inspect non-secret diffs across environments anytime with `bunx genenvs diff stage prod` before regenerating `configmap.yaml`.
@@ -152,7 +152,7 @@ Inspect non-secret diffs across environments anytime with `bunx genenvs diff sta
 If you already compose Kubernetes manifests with Kustomize, either commit `--only configmap` as a manifest resource, or split non-secret keys into a separate `makeConfig` target (e.g. `project: "api-public"`, configured with `dirs: ["./api-public"]`) so `configMapGenerator` stays secret-free alongside cluster-managed secrets:
 
 ```bash
-bunx genenvs generate prod --cwd envs --project api-public --no-env-comments
+bunx genenvs generate prod --project api-public --no-env-comments
 ```
 
 ```yaml
@@ -169,7 +169,7 @@ For simple clusters without GitOps operators, decrypt secrets in memory inside a
 
 ```bash
 sops exec-env envs/secrets.prod.enc.yaml \
-  'bunx genenvs kubernetes prod --cwd envs --project api --namespace prod --allow-plaintext-secrets | kubectl apply -f -'
+  'bunx genenvs kubernetes prod --project api --namespace prod --allow-plaintext-secrets | kubectl apply -f -'
 ```
 
 Combined stream (`--only all`, the default):
@@ -224,8 +224,8 @@ Pick **Option A** when scripts consume the standard `{ path, content }` artifact
 `genenvs manifest <env>` prints deterministic JSON (`schemaVersion: 1`) with all rendered files sorted by `path` (secrets redacted by default, or plaintext with `--allow-plaintext-secrets`):
 
 ```bash
-bunx genenvs manifest prod --cwd envs
-sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs manifest prod --cwd envs --allow-plaintext-secrets'
+bunx genenvs manifest prod
+sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs manifest prod --allow-plaintext-secrets'
 ```
 
 ```json
@@ -305,11 +305,11 @@ When your runtime expects generated files (`.env`, `.yaml`, `.toml`, `.js`/`.ts`
 
 ```bash
 # Write only non-secret frontend config (no sops key needed)
-bunx genenvs generate prod --cwd envs --project web
+bunx genenvs generate prod --project web
 
-# Write all configs including secrets into a clean output folder (--rebase resolves relative to --cwd)
+# Write all configs including secrets into a clean output folder (--rebase resolves relative to repo root when ./envs is auto-discovered)
 sops exec-env envs/secrets.prod.enc.yaml \
-  'bunx genenvs generate prod --cwd envs --rebase ../dist --flat --allow-plaintext-secrets'
+  'bunx genenvs generate prod --rebase ./dist --flat --allow-plaintext-secrets'
 ```
 
 Output:

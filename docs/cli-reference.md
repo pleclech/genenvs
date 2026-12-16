@@ -18,7 +18,7 @@ Jump to: [Global Options](#conventions--global-options) · [Options Index](#opti
 ## Conventions & Global Options
 
 - **Syntax:** Options with values accept both `--flag value` and `--flag=value`.
-- **Module discovery:** When `--cwd` is omitted and the current directory has no `*.env.ts` files, `genenvs` automatically checks `./envs` and uses it if `./envs/*.env.ts` exists. `base.env.ts` is reserved for shared schemas/defaults (it must still `export const config` so `genenvs check` can validate it).
+- **Module discovery:** When `--cwd` is omitted and the current directory has no `*.env.ts` files, `genenvs` automatically checks `./envs` and uses it if `./envs/*.env.ts` exists. `base.env.ts` is reserved for shared schemas/defaults (it must still `export const config` so `genenvs check` can validate it). Examples below assume `./envs/*.env.ts`, so `--cwd` is omitted; pass `--cwd <path>` when your modules live elsewhere.
 - **`--rebase` base path:** When `./envs` is auto-discovered, `--rebase` resolves relative to your current directory (so `--rebase . --flat` writes to the repo root). When `--cwd <dir>` is passed explicitly, `--rebase` resolves relative to `--cwd`.
 
 | Exit Code | Meaning |
@@ -129,7 +129,7 @@ Detected 2 secret variable(s) mapped to secretEnv(...) without plaintext values:
 - **Flags:** `--cwd <path>`
 
 ```bash
-bunx genenvs list --cwd envs
+bunx genenvs list
 ```
 
 Output:
@@ -161,7 +161,8 @@ api:
 
 ```bash
 bunx genenvs check
-bunx genenvs check --cwd envs --project api
+bunx genenvs check --project api
+bunx genenvs check --cwd packages/api/envs --project api
 ```
 
 Output:
@@ -195,8 +196,8 @@ Checked 3 environments
 - **Flags:** `--cwd <path>`, `--project <name>`
 
 ```bash
-bunx genenvs diff stage prod --cwd envs
-bunx genenvs diff stage prod --cwd envs --project api,worker
+bunx genenvs diff stage prod
+bunx genenvs diff stage prod --project api,worker
 ```
 
 Output:
@@ -225,10 +226,10 @@ Output:
 
 ```bash
 # Check prod.env.ts against the files previously generated for prod
-bunx genenvs diff prod --disk --cwd envs
+bunx genenvs diff prod --disk
 
 # Check all environments in CI (e.g., if generated under ./dist with --flat)
-bunx genenvs diff --all --disk --cwd envs --rebase ./dist --flat --no-env-comments
+bunx genenvs diff --all --disk --rebase ./dist --flat --no-env-comments
 ```
 
 Sample drift output (for example, `prod.env.ts` sets `LOG_LEVEL="info"`, but `api/.env` on disk still has `LOG_LEVEL="debug"` because someone edited it manually or forgot to re-run `genenvs generate prod`):
@@ -253,13 +254,13 @@ Sample drift output (for example, `prod.env.ts` sets `LOG_LEVEL="info"`, but `ap
 
 ```bash
 # Trace a rendered .env variable name
-bunx genenvs explain prod DB_HOST --cwd envs
+bunx genenvs explain prod DB_HOST
 
 # Trace a schema dot-path (shows .env, YAML, TOML, and JS/TS targets together)
-bunx genenvs explain prod .db.host --cwd envs
+bunx genenvs explain prod .db.host
 
 # Inspect a secret variable safely
-bunx genenvs explain prod DB_PASS --cwd envs
+bunx genenvs explain prod DB_PASS
 ```
 
 Sample output for an env var (`DB_HOST`):
@@ -307,9 +308,9 @@ Querying a schema dot-path (`.db.host`) lists non-`.env` targets as well (e.g. `
 | `json-schema` | Sanitized JSON Schema (falls back to generic JSON Schema types for custom constraints; `--project` not allowed) | `writeOnly: true`, default omitted |
 
 ```bash
-bunx genenvs docs prod --cwd envs
-bunx genenvs docs prod --cwd envs --format env-example > .env.example
-bunx genenvs docs prod --cwd envs --format json-schema > env.schema.json
+bunx genenvs docs prod
+bunx genenvs docs prod --format env-example > .env.example
+bunx genenvs docs prod --format json-schema > env.schema.json
 ```
 
 Sample Markdown (`--format md`) output:
@@ -355,21 +356,21 @@ Also supports `--secrets-yaml`, `--secrets-json`, and `--secrets-env` (see [In-M
 
 ```bash
 # Preview safely without touching disk
-bunx genenvs generate prod --cwd envs --dry-run
+bunx genenvs generate prod --dry-run
 
 # Watch mode during local development (load secrets from a file if needed, not stdin)
-bunx genenvs generate local --cwd envs --watch
+bunx genenvs generate local --watch
 
 # Rebase into ./dist/.envs/<dirs>/<file> vs ./dist/<file> (--flat)
-bunx genenvs generate prod --cwd envs --project api --rebase ../dist
-bunx genenvs generate prod --cwd envs --project api --rebase ../dist --flat --no-env-comments
+bunx genenvs generate prod --project api --rebase ./dist
+bunx genenvs generate prod --project api --rebase ./dist --flat --no-env-comments
 
 # Write files including decrypted secrets (enforces 0600 permissions; keep outputs in .gitignore!)
 sops exec-env envs/secrets.prod.enc.yaml \
-  'bunx genenvs generate prod --cwd envs --allow-plaintext-secrets'
+  'bunx genenvs generate prod --allow-plaintext-secrets'
 ```
 
-Sample output (`--cwd envs --rebase ../dist --flat`):
+Sample output (`--rebase ./dist --flat`):
 
 ```text
 Changed working directory to: /path/to/project/envs
@@ -385,15 +386,15 @@ generating env file: prod → /path/to/project/dist/.env
 
 ```bash
 # Local dev without secrets
-bunx genenvs exec local --cwd envs --project api -- bun run dev
+bunx genenvs exec local --project api -- bun run dev
 
 # Production / staging with decrypted secrets in RAM only (JS or Go/Rust/Python binary)
 sops exec-env envs/secrets.prod.enc.yaml \
-  'bunx genenvs exec prod --cwd envs --project api --allow-plaintext-secrets -- node dist/server.js'
+  'bunx genenvs exec prod --project api --allow-plaintext-secrets -- node dist/server.js'
 
 # Using the standalone genenvs binary with a Go server (no Bun required on the host)
 sops -d envs/secrets.prod.enc.yaml \
-  | genenvs exec prod --cwd envs --project api --secrets-yaml - --allow-plaintext-secrets -- ./my-go-server
+  | genenvs exec prod --project api --secrets-yaml - --allow-plaintext-secrets -- ./my-go-server
 ```
 
 - Only injects variables from `.env` targets in `<env>.env.ts` (for apps that read `YAML`, `TOML`, or `JS/TS` config files instead of env vars, use `genenvs generate` or `genenvs kubernetes`).
@@ -413,13 +414,13 @@ sops -d envs/secrets.prod.enc.yaml \
 
 ```bash
 # List required secret fields, projects, and descriptions
-bunx genenvs secrets prod --cwd envs
+bunx genenvs secrets prod
 
 # Verify all required secrets are set and non-empty (exits 1 if any are missing)
-bunx genenvs secrets prod --cwd envs --verify
+bunx genenvs secrets prod --verify
 
 # Verify against piped YAML secrets
-sops -d envs/secrets.prod.enc.yaml | bunx genenvs secrets prod --cwd envs --secrets-yaml - --verify
+sops -d envs/secrets.prod.enc.yaml | bunx genenvs secrets prod --secrets-yaml - --verify
 ```
 
 - **Flags:** `--verify`, `--secrets-yaml` / `--secrets-json` / `--secrets-env <path|->`, `--cwd <path>`, `--project <name>`
@@ -464,11 +465,11 @@ When a required secret is missing, `--verify` exits with code `1` and marks miss
 
 ```bash
 # Redacted JSON manifest (safe in CI logs/PR previews)
-bunx genenvs manifest prod --cwd envs
+bunx genenvs manifest prod
 
 # Plaintext manifest for downstream tooling
 sops exec-env envs/secrets.prod.enc.yaml \
-  'bunx genenvs manifest prod --cwd envs --allow-plaintext-secrets'
+  'bunx genenvs manifest prod --allow-plaintext-secrets'
 ```
 
 Sample redacted JSON output:
@@ -503,16 +504,16 @@ See [Delivery Adapters](./delivery-adapters.md#3-ansible--custom-tooling-genenvs
 
 ```bash
 # 1. Secret-free GitOps stream (ConfigMap + ExternalSecret together)
-bunx genenvs kubernetes prod --cwd envs --project api --only gitops \
+bunx genenvs kubernetes prod --project api --only gitops \
   --namespace prod --secret-store vault-backend --remote-key-prefix prod/api
 
 # 2. Secret only piped into kubeseal (no plaintext Secret YAML on disk)
 sops exec-env envs/secrets.prod.enc.yaml \
-  'bunx genenvs kubernetes prod --cwd envs --project api --only secret --namespace prod --allow-plaintext-secrets | kubeseal --format yaml > sealed-secret.yaml'
+  'bunx genenvs kubernetes prod --project api --only secret --namespace prod --allow-plaintext-secrets | kubeseal --format yaml > sealed-secret.yaml'
 
 # 3. Default (--only all): ConfigMap + Secret piped straight to kubectl
 sops exec-env envs/secrets.prod.enc.yaml \
-  'bunx genenvs kubernetes prod --cwd envs --project api --namespace prod --allow-plaintext-secrets | kubectl apply -f -'
+  'bunx genenvs kubernetes prod --project api --namespace prod --allow-plaintext-secrets | kubectl apply -f -'
 ```
 
 Sample `--only gitops` output (`ConfigMap` + `ExternalSecret`, secret-free):
@@ -582,7 +583,7 @@ See [Delivery Adapters](./delivery-adapters.md#2-kubernetes-genenvs-kubernetes) 
 | `--allow-plaintext-secrets` | [`generate`](#genenvs-generate-env), [`manifest`](#genenvs-manifest-env), [`kubernetes`](#genenvs-kubernetes-env), [`exec`](#genenvs-exec-env----command) | Permit `secret: true` fields in rendered or delivered output |
 | `--cwd <path>` | All commands | Directory containing `*.env.ts` modules (default: `.`, auto-detects `./envs`) |
 | `--disk` | [`diff`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Compare rendered files against previously generated files on disk |
-| `--dry-run` | [`generate`](#genenvs-generate-env), [`init`](#genenvs-init), [`import`](#genenvs-import-file--namefile) | Preview rendered or scaffolded files without writing to disk |
+| `--dry-run` | [`generate`](#genenvs-generate-env), [`init`](#genenvs-init-dir), [`import`](#genenvs-import-file--namefile) | Preview rendered or scaffolded files without writing to disk |
 | `--extract-secrets-yaml <path\|->` | [`import`](#genenvs-import-file--namefile) | Emit detected secrets as `0600` YAML or stdout (`-`) during single-file `import` |
 | `--flat` | [`generate`](#genenvs-generate-env), [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Write/compare files directly under `--rebase <path>` with no subdirectories |
 | `--format <type>` | [`docs`](#genenvs-docs-env) | Output format: `md` *(default)*, `env-example`, or `json-schema` |

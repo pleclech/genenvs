@@ -2052,14 +2052,14 @@ Options:
                            Write detected secrets as 0600 YAML or stdout (-) during import
 
 Examples:
-  genenvs init
+  genenvs init envs
   genenvs import local=.env.local prod=.env.prod --cwd envs
-  genenvs check --cwd envs
-  genenvs diff local prod --cwd envs
-  genenvs generate local --cwd envs --dry-run
-  genenvs exec local --cwd envs --project api -- bun run dev
-  genenvs secrets prod --cwd envs --verify
-  genenvs kubernetes prod --cwd envs --project api --only gitops --namespace prod
+  genenvs check
+  genenvs diff local prod
+  genenvs generate local --dry-run
+  genenvs exec local --project api -- bun run dev
+  genenvs secrets prod --verify
+  genenvs kubernetes prod --project api --only gitops --namespace prod
 
 Run 'genenvs <command> --help' or 'genenvs help <command>' for command-specific options and examples.
 `;
@@ -2087,10 +2087,10 @@ Options:
   -h, --help               Show help for generate
 
 Examples:
-  genenvs generate local --cwd envs --dry-run
-  genenvs generate local --cwd envs --watch
-  genenvs generate prod --cwd envs --rebase ../dist --flat --no-env-comments
-  sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs generate prod --cwd envs --allow-plaintext-secrets'
+  genenvs generate local --dry-run
+  genenvs generate local --watch
+  genenvs generate prod --rebase ./dist --flat --no-env-comments
+  sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs generate prod --allow-plaintext-secrets'
 `,
   check: `
 Usage:
@@ -2106,8 +2106,8 @@ Options:
 
 Examples:
   genenvs check
-  genenvs check --cwd envs
-  genenvs check --cwd envs --project api
+  genenvs check --project api
+  genenvs check --cwd packages/api/envs --project api
 `,
   diff: `
 Usage:
@@ -2129,9 +2129,9 @@ Options:
   -h, --help               Show help for diff
 
 Examples:
-  genenvs diff stage prod --cwd envs
-  genenvs diff prod --disk --cwd envs
-  genenvs diff --all --disk --cwd envs --rebase ./dist --flat --no-env-comments
+  genenvs diff stage prod
+  genenvs diff prod --disk
+  genenvs diff --all --disk --rebase ./dist --flat --no-env-comments
 `,
   explain: `
 Usage:
@@ -2149,9 +2149,9 @@ Options:
   -h, --help               Show help for explain
 
 Examples:
-  genenvs explain prod DB_HOST --cwd envs
-  genenvs explain prod .db.host --cwd envs
-  genenvs explain prod DB_PASS --cwd envs
+  genenvs explain prod DB_HOST
+  genenvs explain prod .db.host
+  genenvs explain prod DB_PASS
 `,
   docs: `
 Usage:
@@ -2166,9 +2166,9 @@ Options:
   -h, --help               Show help for docs
 
 Examples:
-  genenvs docs prod --cwd envs
-  genenvs docs prod --cwd envs --format env-example > .env.example
-  genenvs docs prod --cwd envs --format json-schema > env.schema.json
+  genenvs docs prod
+  genenvs docs prod --format env-example > .env.example
+  genenvs docs prod --format json-schema > env.schema.json
 `,
   secrets: `
 Usage:
@@ -2186,9 +2186,9 @@ Options:
   -h, --help               Show help for secrets
 
 Examples:
-  genenvs secrets prod --cwd envs
-  genenvs secrets prod --cwd envs --verify
-  sops -d envs/secrets.prod.enc.yaml | genenvs secrets prod --cwd envs --secrets-yaml - --verify
+  genenvs secrets prod
+  genenvs secrets prod --verify
+  sops -d envs/secrets.prod.enc.yaml | genenvs secrets prod --secrets-yaml - --verify
 `,
   manifest: `
 Usage:
@@ -2208,8 +2208,8 @@ Options:
   -h, --help               Show help for manifest
 
 Examples:
-  genenvs manifest prod --cwd envs
-  sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs manifest prod --cwd envs --allow-plaintext-secrets'
+  genenvs manifest prod
+  sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs manifest prod --allow-plaintext-secrets'
 `,
   kubernetes: `
 Usage:
@@ -2236,9 +2236,9 @@ Options:
   -h, --help               Show help for kubernetes
 
 Examples:
-  genenvs kubernetes prod --cwd envs --project api --only gitops --namespace prod --secret-store vault-backend
-  genenvs kubernetes prod --cwd envs --project api --only configmap --namespace prod
-  sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs kubernetes prod --cwd envs --project api --allow-plaintext-secrets | kubectl apply -f -'
+  genenvs kubernetes prod --project api --only gitops --namespace prod --secret-store vault-backend
+  genenvs kubernetes prod --project api --only configmap --namespace prod
+  sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs kubernetes prod --project api --allow-plaintext-secrets | kubectl apply -f -'
 `,
   exec: `
 Usage:
@@ -2258,9 +2258,9 @@ Options:
   -h, --help               Show help for exec
 
 Examples:
-  genenvs exec local --cwd envs -- bun run dev
-  genenvs exec prod --cwd envs --project api --secrets-yaml .secrets.prod.yaml --allow-plaintext-secrets -- bun run start
-  sops -d envs/secrets.prod.enc.yaml | genenvs exec prod --cwd envs --secrets-yaml - --allow-plaintext-secrets -- ./server
+  genenvs exec local -- bun run dev
+  genenvs exec prod --project api --secrets-yaml .secrets.prod.yaml --allow-plaintext-secrets -- bun run start
+  sops -d envs/secrets.prod.enc.yaml | genenvs exec prod --secrets-yaml - --allow-plaintext-secrets -- ./server
 `,
   init: `
 Usage:
@@ -2276,8 +2276,8 @@ Options:
   -h, --help               Show help for init
 
 Examples:
-  genenvs init
   genenvs init envs
+  genenvs init
   genenvs init --dry-run
   genenvs init --cwd ./packages/api
 `,
@@ -2313,7 +2313,7 @@ Options:
 
 Examples:
   genenvs list
-  genenvs list --cwd envs
+  genenvs list --cwd packages/api/envs
 `,
   version: `
 Usage:
