@@ -2876,4 +2876,102 @@ export const config = makeConfig(
       "--remote-key-prefix cannot contain control characters",
     );
   });
+
+  test("supports per-command help without interfering with exec child --help", async () => {
+    const commandChecks = [
+      {
+        cmd: "generate",
+        expected: ["genenvs generate <env-name>", "--watch"],
+        unexpected: ["--secret-store-kind"],
+      },
+      {
+        cmd: "kubernetes",
+        expected: ["genenvs kubernetes <env-name>", "--secret-store-kind"],
+        unexpected: ["--extract-secrets-yaml"],
+      },
+      {
+        cmd: "exec",
+        expected: ["genenvs exec <env-name>", "--allow-plaintext-secrets"],
+        unexpected: ["--rebase"],
+      },
+      {
+        cmd: "import",
+        expected: [
+          "genenvs import <file | name=file>",
+          "--extract-secrets-yaml",
+        ],
+        unexpected: ["--watch"],
+      },
+      {
+        cmd: "init",
+        expected: ["genenvs init [options]", "--dry-run"],
+        unexpected: ["--secret-store-kind"],
+      },
+    ];
+
+    for (const check of commandChecks) {
+      for (const args of [
+        [check.cmd, "--help"],
+        [check.cmd, "-h"],
+        ["help", check.cmd],
+      ]) {
+        const result = await runCli(args);
+        expect(result.exitCode).toBe(0);
+        for (const snippet of check.expected) {
+          expect(result.stdout).toContain(snippet);
+        }
+        for (const snippet of check.unexpected) {
+          expect(result.stdout).not.toContain(snippet);
+        }
+      }
+    }
+
+    const unknownHelp = await runCli(["help", "unknown-cmd"]);
+    expect(unknownHelp.exitCode).not.toBe(0);
+    expect(unknownHelp.stderr).toContain("Unknown command: unknown-cmd");
+
+    const projectDir = await createProject();
+    const execHelpForward = await runCli([
+      "exec",
+      "dev",
+      "--cwd",
+      projectDir,
+      "--project",
+      "api",
+      "--",
+      "sh",
+      "-c",
+      'printf "%s" "$1"',
+      "_",
+      "--help",
+    ]);
+    expect(execHelpForward.exitCode).toBe(0);
+    expect(execHelpForward.stdout.trim()).toBe("--help");
+    expect(execHelpForward.stdout).not.toContain("genenvs exec <env-name>");
+  });
+
+  test("init scaffolds modern getEnvVar, secretEnv guidance, and bunx next steps", async () => {
+    const initRoot = await mkdtemp(path.join(tmpdir(), "genenvs-init-modern-"));
+    const init = await runCli(["init", "--cwd", initRoot]);
+    expect(init.exitCode).toBe(0);
+    expect(init.stdout).toContain("bunx genenvs check --cwd env-examples");
+    expect(init.stdout).toContain(
+      "bunx genenvs diff local prod --cwd env-examples",
+    );
+    expect(init.stdout).toContain("bunx genenvs exec local --cwd env-examples");
+
+    const baseContent = await readFile(
+      path.join(initRoot, "env-examples", "base.env.ts"),
+      "utf8",
+    );
+    expect(baseContent).toContain('.describe("Database host")');
+    expect(baseContent).toContain("secretEnv");
+
+    const prodContent = await readFile(
+      path.join(initRoot, "env-examples", "prod.env.ts"),
+      "utf8",
+    );
+    expect(prodContent).toContain("getEnvVar(");
+    expect(prodContent).not.toContain("envVar(");
+  });
 });

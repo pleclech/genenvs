@@ -1890,109 +1890,377 @@ async function printProjects(baseDir: string) {
   }
 }
 
-function printHelp() {
-  console.log(`
+const GLOBAL_HELP = `
 genenvs - Environment Configuration Generator
 
 Usage:
   genenvs [command] [options] [arguments]
 
 Commands:
-  generate <env-name>    Generate environment configuration files
-  check                  Validate all environment configurations
-  diff <left> <right>    Compare two environments with secrets redacted
-  diff <env-name> --disk Compare an environment against committed files on disk
-  diff --all --disk      Compare all environments against committed files on disk
-  explain <env-name> <key>
-                         Trace a rendered ENV key or schema dot-path across projects
-  docs <env-name>        Print environment variable documentation (Markdown, .env.example, or JSON Schema)
-  secrets <env-name>     List or verify required secret environment variables
-  manifest <env-name>    Print a deterministic JSON manifest (redacted by default)
-  kubernetes <env-name>  Print Kubernetes ConfigMap, Secret, and ExternalSecret YAML
-  exec <env-name> -- <command...>
-                         Run a command with generated environment variables
-  init                   Initialize example environment files
-  import <file | name=file>...
-                         Import existing .env files into base.env.ts and <env>.env.ts
-  list                   List available projects
-  help                   Show this help message
-  version                Show version information
+  Start & Discover:
+    init                   Initialize example environment files in ./env-examples
+    import <file | name=file>...
+                           Import existing .env files into base.env.ts and <env>.env.ts
+    list                   List available projects and environments
+
+  Validate & Inspect:
+    check                  Validate all environment configurations
+    diff <left> <right>    Compare two environments with secrets redacted
+    diff <env-name> --disk Compare an environment against generated files on disk
+    diff --all --disk      Compare all environments against generated files on disk
+    explain <env-name> <key>
+                           Trace a rendered ENV key or schema dot-path across projects
+    docs <env-name>        Print variable docs (Markdown, .env.example, or JSON Schema)
+
+  Generate & Run:
+    generate <env-name>    Generate environment configuration files
+    exec <env-name> -- <command...>
+                           Run a command with generated .env variables in memory
+
+  Secrets & Delivery:
+    secrets <env-name>     List or verify required secret environment variables
+    manifest <env-name>    Print a deterministic JSON manifest (redacted by default)
+    kubernetes <env-name>  Print Kubernetes ConfigMap, Secret, and ExternalSecret YAML
+
+  Other:
+    help [command]         Show global help or help for a specific command
+    version                Show version information
 
 Options:
-  --dry-run             Show what would be generated without writing files
-  --disk                Compare rendered files against committed files on disk (diff only)
-  --all                 Compare every environment against disk (diff --disk only; skips base and *.override.env.ts)
-  --verify              Verify required secrets are set and non-empty (secrets only)
-  --watch               Watch *.env.ts files and regenerate on changes (generate only)
-  --allow-plaintext-secrets
-                        Permit secret fields in generated or delivered output
-  --secrets-json <path|->
-                        Load secret key/value pairs from a JSON file or stdin (-)
-  --secrets-yaml <path|->
-                        Load secret key/value pairs from a YAML file or stdin (-)
-  --secrets-env <path|->
-                        Load secret key/value pairs from a .env file or stdin (-)
-  --extract-secrets-yaml <path|->
-                        Write detected secrets as 0600 YAML or stdout (-) during import
-  --cwd <path>          Change the working directory (default: current directory)
-  --no-env-comments     Omit generated headers across all formats and comments in .env files
-  --project <name>      Project name to filter (comma-separated or repeatable)
-  --rebase <path>       Output directory for generated files (default: same as input)
-  --flat                Generate all files in the root of the output directory (requires --rebase)
-  --only <type>         Filter Kubernetes resources: all, configmap, secret, external-secret, or gitops
-  --namespace <name>    Set metadata.namespace on generated Kubernetes resources
-  --secret-store <name> SecretStore/ClusterSecretStore name for --only external-secret or gitops
-  --secret-store-kind <kind>
-                        Secret store kind for --only external-secret or gitops: ClusterSecretStore (default) or SecretStore
-  --remote-key-prefix <prefix>
-                        Override remoteRef.key prefix for --only external-secret or gitops
-  --format <type>       Output format for docs: md (default), env-example, or json-schema
-  -v, --version         Print version and exit
-  -h, --help            Show this help message
+  Global:
+    --cwd <path>           Directory containing *.env.ts modules (default: .)
+    --project <name>       Project name to filter (comma-separated or repeatable)
+    -v, --version          Print version and exit
+    -h, --help             Show this help message (or 'genenvs <command> --help')
+
+  Secrets:
+    --allow-plaintext-secrets
+                           Permit secret fields in generated or delivered output
+    --secrets-yaml <path|->
+                           Load secret key/value pairs from a YAML file or stdin (-)
+    --secrets-json <path|->
+                           Load secret key/value pairs from a JSON file or stdin (-)
+    --secrets-env <path|-> Load secret key/value pairs from a .env file or stdin (-)
+    --verify               Verify required secrets are set and non-empty (secrets only)
+
+  Generate & Diff:
+    --dry-run              Preview without writing files (generate, init, import)
+    --watch                Watch *.env.ts files and regenerate on changes (generate)
+    --rebase <path>        Output root for generated files or disk diff
+    --flat                 Write/compare files directly under --rebase (requires --rebase)
+    --no-env-comments      Omit generated headers and .env field comments
+    --disk                 Compare rendered files against files on disk (diff)
+    --all                  Compare every environment against disk (diff --disk)
+
+  Kubernetes:
+    --only <type>          Filter resources: all, configmap, secret, external-secret, or gitops
+    --namespace <name>     Set metadata.namespace on generated resources
+    --secret-store <name>  SecretStore/ClusterSecretStore name (external-secret, gitops)
+    --secret-store-kind <kind>
+                           ClusterSecretStore (default) or SecretStore
+    --remote-key-prefix <prefix>
+                           Override remoteRef.key prefix (external-secret, gitops)
+
+  Docs & Import:
+    --format <type>        Output format for docs: md (default), env-example, or json-schema
+    --extract-secrets-yaml <path|->
+                           Write detected secrets as 0600 YAML or stdout (-) during import
 
 Examples:
-  genenvs init                          Initialize example environment files
-  genenvs import .env.example           Scaffold base.env.ts + local.env.ts from .env.example
-  genenvs import local=.env.local prod=.env.prod
-                                         Import multiple .env files into inherited configs
-  genenvs import prod=.env.prod --extract-secrets-yaml - | sops -e --input-type yaml --output-type yaml /dev/stdin > secrets.prod.enc.yaml
-                                         Import schema and pipe extracted secrets straight into sops
-  genenvs generate local                Generate local environment config
-  genenvs generate local --watch        Regenerate automatically when *.env.ts files change
-  genenvs check                         Validate every environment
-  genenvs diff local prod               Compare local and prod safely
-  genenvs diff prod --disk              Check committed files against prod config
-  genenvs diff --all --disk             Check committed files across all environments in CI
-  genenvs explain prod DB_HOST          Trace a rendered variable or schema path across projects
-  genenvs docs prod                     Print Markdown reference table of variables
-  genenvs docs prod --format env-example
-                                         Print a .env.example template with descriptions
-  genenvs docs prod --format json-schema
-                                         Print sanitized JSON Schema for the environment
-  genenvs secrets prod --verify         Check that all required secrets are available
-  sops -d secrets.prod.enc.yaml | genenvs exec prod --secrets-yaml - --allow-plaintext-secrets -- bun run start
-                                         Inject piped YAML secrets without writing files
-  sops -d --output-type dotenv secrets.prod.enc.env | genenvs exec prod --secrets-env - --allow-plaintext-secrets -- bun run start
-                                         Inject piped dotenv secrets without writing files
-  genenvs manifest prod                 Print redacted artifacts as JSON
-  genenvs manifest prod --allow-plaintext-secrets
-                                         Print artifacts with plaintext secrets as JSON
-  genenvs kubernetes prod --project api --only configmap --namespace prod
-                                         Print ConfigMap YAML without plaintext secrets
-  genenvs kubernetes prod --project api --only external-secret --namespace prod --secret-store vault-backend
-                                         Print ExternalSecret YAML using secretEnv sourceEnv metadata
-  genenvs kubernetes prod --project api --only gitops --namespace prod --secret-store vault-backend
-                                         Print secret-free ConfigMap + ExternalSecret YAML together
-  genenvs kubernetes prod --project api --allow-plaintext-secrets
-                                         Print ConfigMap and Secret YAML
-  genenvs exec local --project api --allow-plaintext-secrets -- bun run start
-                                         Run a command without writing env files
-  genenvs generate prod --dry-run       Preview prod environment config
-  genenvs generate prod --allow-plaintext-secrets  Write marked secrets
-  genenvs generate local --cwd ./project Generate from specific directory
-  genenvs generate local --rebase ./output  Generate files in output directory
-  genenvs generate local --rebase ./out --flat  Generate all files in ./out directory
-`);
+  genenvs init
+  genenvs import local=.env.local prod=.env.prod --cwd envs
+  genenvs check --cwd envs
+  genenvs diff local prod --cwd envs
+  genenvs generate local --cwd envs --dry-run
+  genenvs exec local --cwd envs --project api -- bun run dev
+  genenvs secrets prod --cwd envs --verify
+  genenvs kubernetes prod --cwd envs --project api --only gitops --namespace prod
+
+Run 'genenvs <command> --help' or 'genenvs help <command>' for command-specific options and examples.
+`;
+
+const COMMAND_HELP: Record<string, string> = {
+  generate: `
+Usage:
+  genenvs generate <env-name> [options]
+
+Render and write configured output files (.env, .yaml/.yml, .toml, .js/.ts) for <env-name>.
+
+Options:
+  --dry-run                Preview rendered files on stdout without writing to disk
+  --watch                  Watch *.env.ts files and regenerate on changes (no stdin secrets)
+  --rebase <path>          Write outputs under <path>/.envs instead of --cwd
+  --flat                   Write directly under --rebase <path> (requires --rebase)
+  --no-env-comments        Omit generated headers and .env field comments
+  --allow-plaintext-secrets
+                           Permit writing secret fields (enforces 0600 mode on secret files)
+  --secrets-yaml <path|->  Load secrets from a YAML file or stdin (-)
+  --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
+  --secrets-env <path|->   Load secrets from a .env file or stdin (-)
+  --project <name>         Filter to project(s) (comma-separated or repeatable)
+  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  -h, --help               Show help for generate
+
+Examples:
+  genenvs generate local --cwd envs --dry-run
+  genenvs generate local --cwd envs --watch
+  genenvs generate prod --cwd envs --rebase ../dist --flat --no-env-comments
+  sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs generate prod --cwd envs --allow-plaintext-secrets'
+`,
+  check: `
+Usage:
+  genenvs check [options]
+
+Validate every *.env.ts module in --cwd against its ArkType schema, path-safety rules,
+and serializers without requiring secret values.
+
+Options:
+  --project <name>         Filter to project(s) (comma-separated or repeatable)
+  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  -h, --help               Show help for check
+
+Examples:
+  genenvs check
+  genenvs check --cwd envs
+  genenvs check --cwd envs --project api
+`,
+  diff: `
+Usage:
+  genenvs diff <left> <right> [options]
+  genenvs diff <env-name> --disk [options]
+  genenvs diff --all --disk [options]
+
+Compare two environments in memory with secrets [REDACTED], or verify generated files on disk
+have not drifted from *.env.ts definitions. Exits 0 when identical, 1 when differences exist.
+
+Options:
+  --disk                   Compare rendered output against previously generated files on disk
+  --all                    Check every <env>.env.ts against disk (requires --disk)
+  --rebase <path>          Compare against outputs under <path>/.envs (with --disk)
+  --flat                   Compare directly under --rebase <path> (requires --rebase, --disk)
+  --no-env-comments        Match outputs generated with --no-env-comments (with --disk)
+  --project <name>         Filter to project(s) (comma-separated or repeatable)
+  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  -h, --help               Show help for diff
+
+Examples:
+  genenvs diff stage prod --cwd envs
+  genenvs diff prod --disk --cwd envs
+  genenvs diff --all --disk --cwd envs --rebase ./dist --flat --no-env-comments
+`,
+  explain: `
+Usage:
+  genenvs explain <env-name> <key> [options]
+
+Trace a rendered .env variable name (e.g. DB_HOST) or schema dot-path (e.g. .db.host)
+across projects without printing secret values.
+
+Options:
+  --secrets-yaml <path|->  Load secrets from a YAML file or stdin (-)
+  --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
+  --secrets-env <path|->   Load secrets from a .env file or stdin (-)
+  --project <name>         Filter to project(s) (comma-separated or repeatable)
+  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  -h, --help               Show help for explain
+
+Examples:
+  genenvs explain prod DB_HOST --cwd envs
+  genenvs explain prod .db.host --cwd envs
+  genenvs explain prod DB_PASS --cwd envs
+`,
+  docs: `
+Usage:
+  genenvs docs <env-name> [options]
+
+Print environment variable documentation as a Markdown table, .env.example template, or JSON Schema.
+
+Options:
+  --format <type>          Output format: md (default), env-example, or json-schema
+  --project <name>         Filter to project(s) (not allowed with --format json-schema)
+  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  -h, --help               Show help for docs
+
+Examples:
+  genenvs docs prod --cwd envs
+  genenvs docs prod --cwd envs --format env-example > .env.example
+  genenvs docs prod --cwd envs --format json-schema > env.schema.json
+`,
+  secrets: `
+Usage:
+  genenvs secrets <env-name> [options]
+
+List required secretEnv() variables for <env-name>, or verify they are set and non-empty.
+
+Options:
+  --verify                 Exit 1 if any required secret is unset or empty
+  --secrets-yaml <path|->  Load secrets from a YAML file or stdin (-)
+  --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
+  --secrets-env <path|->   Load secrets from a .env file or stdin (-)
+  --project <name>         Filter to project(s) (comma-separated or repeatable)
+  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  -h, --help               Show help for secrets
+
+Examples:
+  genenvs secrets prod --cwd envs
+  genenvs secrets prod --cwd envs --verify
+  sops -d envs/secrets.prod.enc.yaml | genenvs secrets prod --cwd envs --secrets-yaml - --verify
+`,
+  manifest: `
+Usage:
+  genenvs manifest <env-name> [options]
+
+Print a deterministic JSON manifest (schemaVersion: 1) of all rendered artifacts on stdout.
+Secrets are [REDACTED] unless --allow-plaintext-secrets is passed.
+
+Options:
+  --allow-plaintext-secrets
+                           Include plaintext secret values in JSON output
+  --secrets-yaml <path|->  Load secrets from a YAML file or stdin (-)
+  --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
+  --secrets-env <path|->   Load secrets from a .env file or stdin (-)
+  --project <name>         Filter to project(s) (comma-separated or repeatable)
+  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  -h, --help               Show help for manifest
+
+Examples:
+  genenvs manifest prod --cwd envs
+  sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs manifest prod --cwd envs --allow-plaintext-secrets'
+`,
+  kubernetes: `
+Usage:
+  genenvs kubernetes <env-name> [options]
+
+Print Kubernetes ConfigMap, Secret, and/or ExternalSecret YAML manifests on stdout
+from .env export targets in <env-name>.env.ts.
+
+Options:
+  --only <type>            Resources to emit: all (default), configmap, secret, external-secret, or gitops
+  --namespace <name>       Set metadata.namespace on generated resources
+  --secret-store <name>    SecretStore/ClusterSecretStore name (with external-secret or gitops)
+  --secret-store-kind <kind>
+                           ClusterSecretStore (default) or SecretStore (with external-secret or gitops)
+  --remote-key-prefix <prefix>
+                           Override remoteRef.key prefix (default: <env>/<project>)
+  --allow-plaintext-secrets
+                           Permit Secret YAML with plaintext stringData (all, secret)
+  --secrets-yaml <path|->  Load secrets from a YAML file or stdin (-)
+  --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
+  --secrets-env <path|->   Load secrets from a .env file or stdin (-)
+  --project <name>         Filter to project(s) (comma-separated or repeatable)
+  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  -h, --help               Show help for kubernetes
+
+Examples:
+  genenvs kubernetes prod --cwd envs --project api --only gitops --namespace prod --secret-store vault-backend
+  genenvs kubernetes prod --cwd envs --project api --only configmap --namespace prod
+  sops exec-env envs/secrets.prod.enc.yaml 'bunx genenvs kubernetes prod --cwd envs --project api --allow-plaintext-secrets | kubectl apply -f -'
+`,
+  exec: `
+Usage:
+  genenvs exec <env-name> [options] -- <command...>
+
+Inject rendered .env variables from <env-name>.env.ts into a child process in memory
+without writing files to disk. Forwards SIGINT/SIGTERM and returns the child exit code.
+
+Options:
+  --allow-plaintext-secrets
+                           Permit injecting secret fields into the child process
+  --secrets-yaml <path|->  Load secrets from a YAML file or stdin (-)
+  --secrets-json <path|->  Load secrets from a JSON file or stdin (-)
+  --secrets-env <path|->   Load secrets from a .env file or stdin (-)
+  --project <name>         Filter to project(s) (comma-separated or repeatable)
+  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  -h, --help               Show help for exec
+
+Examples:
+  genenvs exec local --cwd envs -- bun run dev
+  genenvs exec prod --cwd envs --project api --secrets-yaml .secrets.prod.yaml --allow-plaintext-secrets -- bun run start
+  sops -d envs/secrets.prod.enc.yaml | genenvs exec prod --cwd envs --secrets-yaml - --allow-plaintext-secrets -- ./server
+`,
+  init: `
+Usage:
+  genenvs init [options]
+
+Scaffold a 4-file starter setup in <cwd>/env-examples/ (base.env.ts, local.env.ts,
+prod.env.ts, README.md). Fails safely without overwriting if files already exist.
+
+Options:
+  --dry-run                Preview what would be created without writing files
+  --cwd <path>             Parent directory for env-examples/ (default: .)
+  -h, --help               Show help for init
+
+Examples:
+  genenvs init
+  genenvs init --dry-run
+  genenvs init --cwd ./packages/api
+`,
+  import: `
+Usage:
+  genenvs import <file | name=file>... [options]
+
+Convert existing .env or .env.example files into typed base.env.ts and <env>.env.ts modules.
+Automatically detects secret-looking keys/values and emits secretEnv(...) without plaintext secrets.
+
+Options:
+  --dry-run                Preview generated modules without writing files
+  --extract-secrets-yaml <path|->
+                           Write detected secrets as 0600 YAML or stdout (-) (single input file only)
+  --project <name>         Project name for generated makeConfig (single project only)
+  --cwd <path>             Output directory for generated *.env.ts files (default: .)
+  -h, --help               Show help for import
+
+Examples:
+  genenvs import .env.example --cwd envs
+  genenvs import local=.env.local prod=.env.prod --cwd envs --project api
+  genenvs import prod=.env.prod --cwd envs --extract-secrets-yaml - | sops -e --input-type yaml --output-type yaml /dev/stdin > envs/secrets.prod.enc.yaml
+`,
+  list: `
+Usage:
+  genenvs list [options]
+
+List all discovered <env>.env.ts environments grouped by project (skips base.env.ts).
+
+Options:
+  --cwd <path>             Directory containing *.env.ts modules (default: .)
+  -h, --help               Show help for list
+
+Examples:
+  genenvs list
+  genenvs list --cwd envs
+`,
+  version: `
+Usage:
+  genenvs version
+  genenvs --version | -v
+
+Print the genenvs CLI version and exit.
+`,
+  help: `
+Usage:
+  genenvs help [command]
+  genenvs <command> --help | -h
+
+Show global CLI usage or command-specific options and examples.
+
+Examples:
+  genenvs help
+  genenvs help generate
+  genenvs kubernetes --help
+`,
+};
+
+function printHelp(topic?: string) {
+  if (!topic) {
+    console.log(GLOBAL_HELP);
+    return;
+  }
+  const commandHelp = COMMAND_HELP[topic];
+  if (!commandHelp) {
+    throw new Error(
+      `Unknown command: ${topic}\nUse 'genenvs help' to see available commands`,
+    );
+  }
+  console.log(commandHelp);
 }
 
 function parseCliArgs(args: string[]): CliCommand {
@@ -2207,7 +2475,12 @@ function parseCliArgs(args: string[]): CliCommand {
       }
       case "--help":
       case "-h":
-        return { name: "help", description: "Show help", options, args: [] };
+        return {
+          name: "help",
+          description: "Show help",
+          options,
+          args: command ? [command] : [],
+        };
       case "--version":
       case "-v":
         return {
@@ -2542,7 +2815,17 @@ function parseCliArgs(args: string[]): CliCommand {
         args: parsedArgs,
       };
     case "help":
-      return { name: "help", description: "Show help", options, args: [] };
+      if (parsedArgs.length > 1) {
+        throw new Error(
+          "help command accepts at most one argument: help [command]",
+        );
+      }
+      return {
+        name: "help",
+        description: "Show help",
+        options,
+        args: parsedArgs,
+      };
     default:
       throw new Error(
         `Unknown command: ${command}\nUse 'genenvs help' to see available commands`,
@@ -2651,7 +2934,7 @@ export async function runCli() {
 
     switch (command.name) {
       case "help":
-        printHelp();
+        printHelp(command.args[0]);
         break;
       case "version":
         console.log(VERSION);

@@ -31,7 +31,7 @@ Jump to: [Global Options](#conventions--global-options) · [Options Index](#opti
 | `--cwd <path>` | All commands | Directory containing `*.env.ts` modules (default: `.`) |
 | `--project <name>` | All except `init`, `list` | Filter to project(s); comma-separated or repeatable (`import` accepts 1 project; rejected on `docs --format json-schema`) |
 | `-v`, `--version` / `version` | Top-level | Print CLI version and exit |
-| `-h`, `--help` / `help` | Top-level | Show inline CLI usage and exit |
+| `-h`, `--help` / `help [command]` | Top-level / per-command | Show global usage or help for a specific command (`genenvs <command> --help`) |
 
 ---
 
@@ -572,7 +572,7 @@ See [Delivery Adapters](./delivery-adapters.md#2-kubernetes-genenvs-kubernetes) 
 | `--extract-secrets-yaml <path\|->` | [`import`](#genenvs-import-file--namefile) | Emit detected secrets as `0600` YAML or stdout (`-`) during single-file `import` |
 | `--flat` | [`generate`](#genenvs-generate-env), [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Write/compare files directly under `--rebase <path>` with no subdirectories |
 | `--format <type>` | [`docs`](#genenvs-docs-env) | Output format: `md` *(default)*, `env-example`, or `json-schema` |
-| `-h`, `--help` / `help` | [Top-level](#conventions--global-options) | Show inline CLI usage and exit |
+| `-h`, `--help` / `help [command]` | [Top-level](#conventions--global-options) | Show global usage or command-specific help (`genenvs <command> --help`) |
 | `--namespace <name>` | [`kubernetes`](#genenvs-kubernetes-env) | Set `metadata.namespace` on generated resources |
 | `--no-env-comments` | [`generate`](#genenvs-generate-env), [`diff --disk`](#genenvs-diff-env---disk-and-genenvs-diff---all---disk) | Omit generated timestamp headers across formats and `.env` field comments |
 | `--only <mode>` | [`kubernetes`](#genenvs-kubernetes-env) | Emit `all` *(default)*, `configmap`, `secret`, `external-secret`, or `gitops` |
