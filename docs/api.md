@@ -26,6 +26,52 @@ Jump to: [Schemas](#schemas--environment-variables) · [Build & Render](#build-r
 > [!NOTE]
 > **ArkType 3 rule:** Always call `.describe(...)` and `.configure(...)` **before** `.default(...)` when writing custom schema fields. ArkType 3 throws if `.configure(...)` is called after `.default(...)`.
 
+### Custom Types & Serialization
+
+- **Built-in ArkType types:** Standard ArkType keywords such as `"string.ip"`, `"string.ip.v4"`, `"string.uuid"`, `"string.email"`, `"string.url"`, and `"Date"` work directly across `.env`, YAML, TOML, and JS/TS (`Date` values serialize as ISO-8601 strings in `.env`).
+- **Custom domain types:** Define types not built into ArkType with `.narrow(...)` for custom validation and `.pipe(...)` for parsing or normalization. Put `.describe(...)` before `.default(...)` or `.pipe(...)` so generated comments keep the description:
+
+```ts
+import { type } from "@atoc/genenvs";
+
+const Cidr = type("string")
+  .describe("VPC CIDR block")
+  .narrow((value, ctx) => {
+    const match = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(value);
+    if (!match) return ctx.mustBe("an IPv4 CIDR block (e.g. 10.0.0.0/16)");
+    const octetsValid = match[1].split(".").every((n) => Number(n) <= 255);
+    const prefix = Number(match[2]);
+    return (octetsValid && prefix <= 32) || ctx.mustBe("a valid IPv4 CIDR block");
+  });
+
+const DurationMs = type("/^\\d+(s|m|h)$/")
+  .describe("Timeout duration in ms")
+  .pipe((value) => {
+    const amount = Number(value.slice(0, -1));
+    const unit = value.slice(-1);
+    const multiplier = unit === "s" ? 1000 : unit === "m" ? 60_000 : 3_600_000;
+    return amount * multiplier;
+  });
+```
+
+- **Serialization boundary (custom classes):** Output serializers support primitives (`string`, `number`, `boolean`), `Date`, plain objects, and arrays. Custom JavaScript class instances (`URL`, `Map`, `Set`, or user-defined classes) fail serialization (for example, TOML throws `Unsupported TOML value ...: object is not supported`) unless you convert them with `.pipe(...)` first:
+
+```ts
+const EndpointUrl = type("instanceof", URL).pipe((url) => url.toString());
+```
+
+- **Organizing custom types (works with the standalone binary):** For small setups, define custom types directly in `envs/base.env.ts` above `EnvSchema`. For larger projects, put shared types in a plain helper module such as `envs/types.ts` (do **not** name it `*.env.ts`, because `genenvs check` and `list` treat every `*.env.ts` file as an environment) and import them from `envs/base.env.ts`:
+
+```text
+envs/
+  types.ts       # export const Cidr = ...; export const DurationMs = ...;
+  base.env.ts    # import { Cidr, DurationMs } from "./types";
+  local.env.ts
+  prod.env.ts
+```
+
+The standalone `genenvs` binary embeds `"@atoc/genenvs"` and `"arktype"` and loads relative local `.ts` files plus standard JavaScript and `node:*` APIs with no `node_modules` needed. Avoid importing third-party npm packages inside `envs/types.ts` or `envs/base.env.ts` if you run with the standalone binary alone.
+
 [↑ Back to top](#programmatic-api)
 
 ---

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { generateEnv, makeConfig, makeEnv, type } from "./index";
+import { generateEnv, makeConfig, makeEnv, renderEnv, type } from "./index";
 
 class TestWriter {
   private content: string[] = [];
@@ -688,5 +688,61 @@ describe("ENV Serialization", () => {
       NLWITHQUOTE: 'a"b\nc',
       PLAINCR: "plain\rline",
     });
+  });
+
+  test("serializes Date values as clean ISO strings in .env files and rejects invalid Dates", async () => {
+    const Schema = type({ scheduledAt: "Date" });
+    const target = join(tempDir, "date.env");
+    const cfg = makeConfig(
+      makeEnv(Schema, { scheduledAt: new Date("2026-12-16T19:00:00.000Z") }),
+      {
+        file: "date.env",
+        dirs: ["."],
+        keys: [".scheduledAt"],
+      },
+    );
+
+    const rendered = renderEnv(cfg, {
+      generatedAt: new Date(0),
+      outputRoot: tempDir,
+      noEnvComments: true,
+    });
+    expect(rendered[0].content).toBe(
+      'SCHEDULEDAT="2026-12-16T19:00:00.000Z"\n',
+    );
+    expect(rendered[0].variables).toEqual([
+      {
+        name: "SCHEDULEDAT",
+        value: "2026-12-16T19:00:00.000Z",
+        secret: false,
+      },
+    ]);
+
+    await generateEnv(cfg, {
+      envName: "date-test",
+      outputRoot: tempDir,
+      noEnvComments: true,
+    });
+    expect(await loadWithBun(target, ["SCHEDULEDAT"])).toEqual({
+      SCHEDULEDAT: "2026-12-16T19:00:00.000Z",
+    });
+
+    const UnknownSchema = type({ scheduledAt: "unknown" });
+    const invalidCfg = makeConfig(
+      makeEnv(UnknownSchema, { scheduledAt: new Date("invalid") }),
+      {
+        file: "invalid-date.env",
+        dirs: ["."],
+        keys: [".scheduledAt"],
+      },
+    );
+    await expect(
+      generateEnv(invalidCfg, {
+        dryRun: true,
+        envName: "invalid-date",
+        outputRoot: tempDir,
+        writer,
+      }),
+    ).rejects.toThrow(/invalid Date/i);
   });
 });

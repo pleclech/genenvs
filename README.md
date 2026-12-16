@@ -213,6 +213,7 @@ See [Secrets](#secrets) when you are ready to add your first secret.
   - `--out-dir <path>`: preserves `dirs` directly under `<path>/<dirs>/<file>` with no `.envs/` wrapper (e.g. `genenvs generate prod --out-dir .` writes `apps/api/.env` and `apps/web/.env` from `./envs/prod.env.ts`).
   - `--rebase <path>`: writes files under `<path>/.envs/<dirs>/<file>`.
   - `--flat` *(with `--out-dir` or `--rebase`)*: strips subdirectories and writes `<path>/<file>` (e.g. `--rebase ./dist --flat` writes `./dist/.env`).
+- **Custom types & serialization:** Built-in ArkType types (`"string.ip"`, `"string.uuid"`, `"Date"`) and custom `.narrow(...)` / `.pipe(...)` types work across all formats; custom JavaScript class instances (`URL`, `Map`, `Set`, or user classes) must be piped to primitives or plain objects before output (see [Custom Types & Serialization](https://github.com/pleclech/genenvs/blob/main/docs/api.md#custom-types--serialization)).
 
 #### Env Helper Cheat Sheet
 

@@ -49,6 +49,12 @@ export function envValueToString(value: unknown): string {
   if (typeof value === "number" || typeof value === "boolean") {
     return value.toString();
   }
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      throw new Error("Unsupported ENV value: invalid Date");
+    }
+    return value.toISOString();
+  }
   if (Array.isArray(value) || (typeof value === "object" && value !== null)) {
     // For arrays and objects, use JSON encoding
     const jsonStr = JSON.stringify(value);
@@ -84,7 +90,12 @@ function flattenObject(
     const newKey = parentKey ? `${parentKey}_${key}` : key;
     const newDotPath = parentDotPath ? `${parentDotPath}.${key}` : key;
 
-    if (value && typeof value === "object" && !Array.isArray(value)) {
+    if (
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      !(value instanceof Date)
+    ) {
       if (seen.has(value)) {
         throw new Error(`circular reference in ENV value at <${newKey}>`);
       }

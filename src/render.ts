@@ -210,7 +210,12 @@ function collectRenderedEnvVariables(
   variables: Map<string, RenderedEnvVariable>,
   seen: Set<object> = new Set(),
 ): void {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
+  if (
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    !(value instanceof Date)
+  ) {
     if (seen.has(value)) {
       throw new Error(
         `circular reference in ENV value at <${valuePath.join(".")}>`,
