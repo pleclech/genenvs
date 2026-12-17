@@ -3,6 +3,7 @@
 !.npmignore
 !.gitlab-ci.yml
 !.github/
+!.github/FUNDING.yml
 !.github/workflows/
 !.github/workflows/**
 !package.json
